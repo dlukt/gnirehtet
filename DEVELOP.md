@@ -33,13 +33,12 @@ formatting and Rust tests. For Android alone, use `:app:check`,
 `:app:assembleDebug` or `:app:assembleRelease`. For the relay alone, use
 `:relay-rust:check`, `:relay-rust:debug` or `:relay-rust:release`.
 
-The Android app retains minimum API 21, target 29 and version code 9. It is
-sideloaded via adb. Lint reports the expired Play publishing target as a
-warning. Changing the target needs separate work on foreground services and
-notification intents. Testing downloads through the VPN does not establish
-eligibility to publish this APK on Play. When testing an existing version 9
-installation, explicitly install the new APK with the matching signing key.
-The relay checks the version code and can otherwise reuse the old client.
+The Android client uses minimum API 21, target 29 and version code 11.
+Keep the version code in `app/build.gradle`, `REQUIRED_APK_VERSION_CODE`
+and `app/tests/check-adb.sh` in sync. The relay checks this value before
+installing. The client is sideloaded via adb. Lint warns about the expired
+Play publishing target. Testing Play downloads through the VPN does not
+establish eligibility to publish this APK on Play.
 
 On Android 12, disable Wi-Fi and mobile data, start the relay and approve the
 VPN. Run `app/tests/check-vpn-network.sh` as the adb user. Repeat after USB
@@ -53,30 +52,42 @@ high water mark to exercise backpressure within a single TCP window.
 
 ### Release packages
 
-Use Python 3.9+ and a clean checkout. Set `RELEASE_STORE_FILE` (absolute
-path), `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS` and `RELEASE_KEY_PASSWORD`
-in your private `~/.gradle/gradle.properties`. Keep the signing key stable
-for upgrades. Without it, Gradle produces an unsigned release APK.
+Use Python 3.9+ and a clean checkout. Gradle builds an unsigned release APK.
+On the signing workstation, `./release` runs the Android checks and calls
+`config/sign-apk` with the permanent PKCS#12 key in
+`~/Documents/secrets/gnirehtet/` (0700). Keep `release.p12`, `alias` and
+`password` private (0600). Never replace the key. The helper verifies the
+APK against the pinned public certificate SHA-256 before packaging.
 
-On Linux, install `gcc-mingw-w64-x86-64` and run `./release` for both
-static musl Linux binaries and Windows. Select a single platform with
-`./release --platform linux-arm64` or use `--help` for other choices. Build
-both macOS targets on a Mac with Xcode command line tools. To reuse one
-signed APK across hosts, pass `--apk /path/to/gnirehtet.apk` from the same
-revision. Each invocation writes ZIPs and a SHA256SUMS.txt for that invocation
-in dist/. The archives have stable names per commit, fixed timestamps, modes
-and entry order. Encrypted Play dependency metadata is disabled to keep the APK deterministic.
-Use the same RSA signing key and clean checkout for each build. Compiler, SDK,
-signing key and linker differences can change the inputs. macOS packages
-are not Developer ID signed or notarized.
+On Linux, install `gcc-mingw-w64-x86-64` and run `./release` for static
+Linux AMD64, Linux ARM64 and Windows AMD64 builds. Select a single target
+with `--platform linux-arm64` or see `--help`. Build both macOS targets on
+a Mac with Xcode command line tools. Pass `--apk /path/to/gnirehtet.apk`
+to reuse the verified APK from the same revision without moving the key.
+Each invocation writes versioned ZIPs and a checksum list for that invocation
+in `dist/`. Use the same compiler, SDK and linker for byte comparisons.
+ZIP entry order, timestamps and modes are fixed. Android dependency metadata
+is disabled and the Windows linker omits timestamps. The signature covers
+the Android APK. Native executables and ZIPs have no platform signatures
+or notarization.
 
-GitHub Actions builds test packages with a debug APK. For distribution, run
-**Build and verify** manually on a trusted revision with **release** enabled.
-Set repository secrets `RELEASE_STORE_BASE64` (base64 keystore),
-`RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS` and `RELEASE_KEY_PASSWORD`.
-The workflow verifies one signed release APK and shares it across the five
-Rust builds. Download the artifacts and verify each checksum in its own
-directory. The workflow does not publish releases.
+### Release procedure
+
+1. Match the Android version name to the Rust package and lockfile, increment
+   the Android version code and update the installation table. Run the tests.
+2. On a reviewed branch, dispatch **Build and verify** with **release** enabled.
+   This produces candidate artifacts without publishing. Ordinary PR builds
+   use a debug APK. The signing step reads repository secrets
+   `RELEASE_STORE_BASE64`, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS` and
+   `RELEASE_KEY_PASSWORD`. Keep them out of source, arguments and logs.
+3. Review all five jobs. Signed builds compare two Android builds, repeat
+   signing, rebuild each relay from clean Cargo output, check SHA-256 and
+   compare each bundled APK to the same verified APK. Test the ARM64 bundle
+   on hardware and record the results on the PR.
+4. Only after merge, push the matching stable version tag (for example
+   `v3.0.0`) on the reviewed master commit. The workflow checks ancestry and
+   version, runs the signed builds and publishes the five ZIPs and combined
+   `SHA256SUMS.txt` on GitHub. Only the tag publication job can write releases.
 
 ### Android Studio
 
@@ -142,7 +153,7 @@ to use.
 The very first time, Android requests to the user the permission to enable the
 VPN. In that case, the API requires to call
 [`startActivityForResult`], so we need an [`Activity`]: this is the purpose
-of [`AuthorizationActivity`].
+of [`GnirehtetActivity`].
 
 [`RelayTunnel`] manages one connection to the relay server.
 [`PersistentRelayTunnel`] manages [`RelayTunnel`] instances to handle
@@ -155,15 +166,14 @@ connection, we have to split writes at packet boundaries: this is the purpose
 of [`IPPacketOutputStream`].
 
 [`VpnService`]: https://developer.android.com/reference/android/net/VpnService.html
-[`GnirehtetService`]: app/src/main/java/com/genymobile/gnirehtet/GnirehtetService.java
-[`GnirehtetActivity`]: app/src/main/java/com/genymobile/gnirehtet/GnirehtetActivity.java
-[`VpnConfiguration`]: app/src/main/java/com/genymobile/gnirehtet/VpnConfiguration.java
+[`GnirehtetService`]: app/src/main/java/com/github/dlukt/gnirehtet/GnirehtetService.java
+[`GnirehtetActivity`]: app/src/main/java/com/github/dlukt/gnirehtet/GnirehtetActivity.java
+[`VpnConfiguration`]: app/src/main/java/com/github/dlukt/gnirehtet/VpnConfiguration.java
 [`startActivityForResult`]: https://developer.android.com/reference/android/app/Activity.html#startActivityForResult%28android.content.Intent,%20int%29
 [`Activity`]: https://developer.android.com/reference/android/app/Activity.html
-[`AuthorizationActivity`]: app/src/main/java/com/genymobile/gnirehtet/AuthorizationActivity.java
-[`RelayTunnel`]: app/src/main/java/com/genymobile/gnirehtet/RelayTunnel.java
-[`PersistentRelayTunnel`]: app/src/main/java/com/genymobile/gnirehtet/PersistentRelayTunnel.java
-[`IPPacketOutputStream`]: app/src/main/java/com/genymobile/gnirehtet/IPPacketOutputStream.java
+[`RelayTunnel`]: app/src/main/java/com/github/dlukt/gnirehtet/RelayTunnel.java
+[`PersistentRelayTunnel`]: app/src/main/java/com/github/dlukt/gnirehtet/PersistentRelayTunnel.java
+[`IPPacketOutputStream`]: app/src/main/java/com/github/dlukt/gnirehtet/IPPacketOutputStream.java
 
 
 ## Relay server
