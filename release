@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import os
+import json
 from pathlib import Path
 import subprocess
 from zipfile import ZipFile, ZipInfo
@@ -40,7 +41,7 @@ def package(platform, version, apk):
     archive = DIST / f"{name}-{version}.zip"
     # ZipInfo fixes timestamps to the ZIP epoch. Avoid host modes and zlib variation.
     with ZipFile(archive, "w") as bundle:
-        for path in [apk, *files]:
+        for path in [apk, *files, Path("LICENSE"), Path("NOTICE")]:
             filename = "gnirehtet.apk" if path == apk else path.name
             entry = ZipInfo(f"{name}/{filename}")
             entry.create_system = 3
@@ -58,10 +59,14 @@ def main():
     if not args.apk:
         subprocess.run([os.environ.get("GRADLE", "./gradlew"), ":app:check",
                         ":app:assembleRelease"], check=True)
+        subprocess.run(["config/sign-apk", APK], check=True)
     apk = args.apk or APK
     if not apk.is_file():
-        parser.error("Missing signed APK. Configure RELEASE_STORE_FILE and signing properties.")
-    version = subprocess.check_output(["git", "rev-parse", "--short=12", "HEAD"], text=True).strip()
+        parser.error("Missing signed APK")
+    metadata = subprocess.check_output(
+        ["cargo", "metadata", "--locked", "--no-deps", "--format-version=1"],
+        cwd="relay-rust", text=True)
+    version = "v" + json.loads(metadata)["packages"][0]["version"]
     DIST.mkdir(exist_ok=True)
     checksums = [package(platform, version, apk) for platform in platforms]
     (DIST / "SHA256SUMS.txt").write_text("".join(checksums), encoding="ascii")

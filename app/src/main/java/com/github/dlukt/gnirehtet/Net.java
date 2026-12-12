@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package com.genymobile.gnirehtet;
+package com.github.dlukt.gnirehtet;
 
 import java.net.Inet4Address;
 import java.net.InetAddress;

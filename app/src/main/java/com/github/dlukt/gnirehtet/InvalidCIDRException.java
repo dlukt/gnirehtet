@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package com.genymobile.gnirehtet;
+package com.github.dlukt.gnirehtet;
 
 public class InvalidCIDRException extends Exception {
 

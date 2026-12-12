@@ -1,4 +1,4 @@
-package com.genymobile.gnirehtet;
+package com.github.dlukt.gnirehtet;
 
 import android.app.Activity;
 import android.content.Intent;
@@ -18,8 +18,8 @@ public class GnirehtetActivity extends Activity {
 
     private static final String TAG = GnirehtetActivity.class.getSimpleName();
 
-    public static final String ACTION_GNIREHTET_START = "com.genymobile.gnirehtet.START";
-    public static final String ACTION_GNIREHTET_STOP = "com.genymobile.gnirehtet.STOP";
+    public static final String ACTION_GNIREHTET_START = "com.github.dlukt.gnirehtet.START";
+    public static final String ACTION_GNIREHTET_STOP = "com.github.dlukt.gnirehtet.STOP";
 
     public static final String EXTRA_DNS_SERVERS = "dnsServers";
     public static final String EXTRA_ROUTES = "routes";

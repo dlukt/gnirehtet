@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package com.genymobile.gnirehtet;
+package com.github.dlukt.gnirehtet;
 
 import android.net.VpnService;
 import android.util.Log;

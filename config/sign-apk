@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Keep signing credentials out of Gradle and process arguments.
+set -euo pipefail
+umask 077
+ulimit -c 0
+signer="$ANDROID_HOME/build-tools/37.0.0/apksigner"
+if [[ -n ${STORE:-} ]]; then
+    directory=$(mktemp -d "$HOME/gnirehtet-signing.XXXXXXXX")
+    trap 'rm -rf "$directory"' EXIT
+    printf '%s' "$STORE" | base64 --decode > "$directory/release.p12"
+    unset STORE
+    passwords=(--ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD)
+else
+    directory="$HOME/Documents/secrets/gnirehtet"
+    KEY_ALIAS=$(cat "$directory/alias")
+    passwords=(--ks-pass "file:$directory/password")
+fi
+"$signer" sign --ks "$directory/release.p12" --ks-key-alias "$KEY_ALIAS" \
+    "${passwords[@]}" --out "$1" app/build/outputs/apk/release/app-release-unsigned.apk
+"$signer" verify --print-certs "$1" | grep -F 'certificate SHA-256 digest: 8aca632f3f0911fde3055e412ef151c2b42d35e54b42c0a1c407bfb4f37078dc'
