@@ -27,3 +27,14 @@ task releaseAll(dependsOn: ['releaseJava', 'releaseRust'])
 task checkJava(dependsOn: [':app:check', ':relay-java:check'])
 task checkRust(dependsOn: ['app:check', ':relay-rust:check'])
 task checkAll(dependsOn: ['checkJava', 'checkRust'])
+
+subprojects {
+    plugins.withId('checkstyle') {
+        checkstyle.toolVersion = '14.5.0'
+    }
+    configurations.configureEach {
+        if (canBeResolved && (name.endsWith('RuntimeClasspath') || name == 'runtimeClasspath' || name == 'checkstyle')) {
+            resolutionStrategy.activateDependencyLocking()
+        }
+    }
+}

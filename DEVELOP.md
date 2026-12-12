@@ -22,6 +22,12 @@ Use the committed lockfile when building.
     cargo audit
 
 Install cargo-audit with `cargo install cargo-audit --version 0.23.0 --locked`.
+Actions runs RustSec and OSV-Scanner 2.7.1 on pushes to master, pull requests
+and weekly. Run `osv-scanner scan source -r app relay-java` to check the JVM
+runtime, test and Checkstyle locks. After dependency changes, regenerate them
+with `./gradlew checkJava debugJava releaseJava --write-locks` and review the diff.
+These locks do not cover the Android Gradle Plugin classpath.
+
 The aggregate Gradle tasks run Android lint, Checkstyle, JVM tests, Rust
 formatting and Rust tests. For individual builds use `debugJava`, `releaseJava`,
 `debugRust` or `releaseRust`. The Java relay still targets Java 8 bytecode.

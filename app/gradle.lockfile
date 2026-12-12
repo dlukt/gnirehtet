@@ -1,0 +1,24 @@
+# This is a Gradle generated file for dependency locking.
+# Manual edits can break the build and are not advised.
+# This file is expected to be part of source control.
+# To regenerate this file, run: ./gradlew :app:dependencies --write-locks
+com.google.code.findbugs:jsr305:3.0.2=checkstyle
+com.google.errorprone:error_prone_annotations:2.52.0=checkstyle
+com.google.guava:failureaccess:1.0.3=checkstyle
+com.google.guava:guava:33.8.0-jre=checkstyle
+com.google.guava:listenablefuture:9999.0-empty-to-avoid-conflict-with-guava=checkstyle
+com.google.j2objc:j2objc-annotations:3.1=checkstyle
+com.puppycrawl.tools:checkstyle:14.5.0=checkstyle
+commons-beanutils:commons-beanutils:1.11.0=checkstyle
+commons-collections:commons-collections:3.2.2=checkstyle
+info.picocli:picocli:4.7.7=checkstyle
+junit:junit:4.13.2=debugUnitTestRuntimeClasspath
+net.sf.saxon:Saxon-HE:13.1=checkstyle
+org.antlr:antlr4-runtime:4.13.2=checkstyle
+org.hamcrest:hamcrest-core:1.3=debugUnitTestRuntimeClasspath
+org.javassist:javassist:3.28.0-GA=checkstyle
+org.jspecify:jspecify:1.0.1=checkstyle
+org.reflections:reflections:0.10.2=checkstyle
+org.slf4j:slf4j-simple:2.0.20=checkstyle
+org.xmlresolver:xmlresolver:6.1.0=checkstyle
+empty=debugAndroidTestRuntimeClasspath,debugRuntimeClasspath,releaseRuntimeClasspath
