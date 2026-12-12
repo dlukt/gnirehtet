@@ -9,8 +9,7 @@ name = "relaylib"
 path = "src/lib.rs"
 
 [dependencies]
-# The selector requires level-triggered readiness and empty interest sets.
-mio = "0.6.23"
+mio = { version = "1.2.6", features = ["os-poll", "net"] }
 slab = "0.4"      # helper for mio Tokens
 log = "0.4"       # for logs
 jiff = "0.2"      # for formatting timestamp in logs

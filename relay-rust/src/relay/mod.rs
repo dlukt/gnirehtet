@@ -17,6 +17,8 @@
 pub use self::relay::Relay;
 pub mod byte_buffer;
 
+#[macro_use]
+mod interrupt;
 mod binary;
 mod client;
 mod close_listener;
@@ -24,13 +26,10 @@ mod close_listener;
 mod connection;
 mod datagram;
 mod datagram_buffer;
-#[macro_use]
-mod interrupt;
 mod ipv4_header;
 mod ipv4_packet;
 mod ipv4_packet_buffer;
 mod net;
-mod packet_source;
 mod packetizer;
 #[allow(clippy::module_inception)] // relay.rs is in relay/
 mod relay;

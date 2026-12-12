@@ -16,7 +16,7 @@
 
 use log::*;
 use mio::net::TcpStream;
-use mio::{Event, PollOpt, Ready, Token};
+use mio::{event::Event, Interest, Token};
 use rand::random;
 use std::cell::RefCell;
 use std::cmp;
@@ -29,30 +29,29 @@ use super::client::{Client, ClientChannel};
 use super::connection::{Connection, ConnectionId};
 use super::ipv4_header::Ipv4Header;
 use super::ipv4_packet::{Ipv4Packet, MAX_PACKET_LENGTH};
-use super::packet_source::PacketSource;
 use super::packetizer::Packetizer;
 use super::selector::Selector;
 use super::stream_buffer::StreamBuffer;
 use super::tcp_header::{self, TcpHeader, TcpHeaderMut};
 use super::transport_header::{TransportHeader, TransportHeaderMut};
+use std::net::Shutdown;
 
 const TAG: &str = "TcpConnection";
 
 // same value as GnirehtetService.MTU in the client
 const MTU: u16 = 0x4000;
 // 20 bytes for IP headers, 20 bytes for TCP headers
-const MAX_PAYLOAD_LENGTH: u16 = MTU - 20 - 20 as u16;
+const MAX_PAYLOAD_LENGTH: u16 = MTU - 20 - 20;
 
 pub struct TcpConnection {
     self_weak: Weak<RefCell<TcpConnection>>,
     id: ConnectionId,
     client: Weak<RefCell<Client>>,
     stream: TcpStream,
-    interests: Ready,
     token: Token,
     client_to_network: StreamBuffer,
     network_to_client: Packetizer,
-    packet_for_client_length: Option<u16>,
+    read_paused: bool,
     closed: bool,
     tcb: Tcb,
 }
@@ -163,17 +162,16 @@ impl TcpConnection {
 
         // interests will be set on the first packet received
         // set the initial value now so that they won't need to be updated
-        let interests = Ready::writable();
+        let interests = Interest::WRITABLE;
         let rc = Rc::new(RefCell::new(Self {
             self_weak: Weak::new(),
             id,
             client,
             stream,
-            interests,
             token: Token(0), // default value, will be set afterwards
             client_to_network: StreamBuffer::new(4 * MAX_PACKET_LENGTH),
             network_to_client: packetizer,
-            packet_for_client_length: None,
+            read_paused: false,
             closed: false,
             tcb: Tcb::new(),
         }));
@@ -185,18 +183,17 @@ impl TcpConnection {
             self_ref.self_weak = Rc::downgrade(&rc);
 
             let rc2 = rc.clone();
-            // must annotate selector type: https://stackoverflow.com/a/44004103/1987178
-            let handler =
-                move |selector: &mut Selector, event| rc2.borrow_mut().on_ready(selector, event);
-            let token =
-                selector.register(&self_ref.stream, handler, interests, PollOpt::level())?;
+            let handler = move |selector: &mut Selector, event: &Event| {
+                rc2.borrow_mut().on_ready(selector, event)
+            };
+            let token = selector.register(&mut self_ref.stream, handler, interests)?;
             self_ref.token = token;
         }
         Ok(rc)
     }
 
     fn create_stream(id: &ConnectionId) -> io::Result<TcpStream> {
-        TcpStream::connect(&id.rewritten_destination().into())
+        TcpStream::connect(id.rewritten_destination().into())
     }
 
     fn remove_from_router(&self) {
@@ -206,51 +203,39 @@ impl TcpConnection {
         client.router().remove(self);
     }
 
-    fn on_ready(&mut self, selector: &mut Selector, event: Event) {
-        #[allow(clippy::match_wild_err_arm)]
-        match self.process(selector, event) {
-            Ok(_) => (),
-            Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => {
-                cx_debug!(target: TAG, self.id, "Spurious event, ignoring")
+    fn on_ready(&mut self, selector: &mut Selector, event: &Event) {
+        let writable = event.is_writable() || event.is_write_closed() || event.is_error();
+        if self.tcb.state == TcpState::SynSent {
+            if writable || event.is_read_closed() || event.is_readable() {
+                self.process_connect(selector);
             }
-            Err(_) => panic!("Unexpected unhandled error"),
-        }
-    }
-    // return Err(err) with err.kind() == io::ErrorKind::WouldBlock on spurious event
-    fn process(&mut self, selector: &mut Selector, event: Event) -> io::Result<()> {
-        if !self.closed {
-            let ready = event.readiness();
-            if ready.is_readable() || ready.is_writable() {
-                if ready.is_writable() {
-                    if self.tcb.state == TcpState::SynSent {
-                        // writable is first triggered when the stream is connected
-                        self.process_connect(selector);
-                    } else {
-                        self.process_send(selector)?;
+        } else {
+            // A blocked write must not consume a read edge from the same event.
+            if writable {
+                while !self.closed && self.may_write() {
+                    if self.process_send(selector).is_err() {
+                        break;
                     }
                 }
-                if !self.closed && ready.is_readable() {
-                    self.process_receive(selector)?;
-                }
-                if !self.closed {
-                    self.update_interests(selector);
-                }
-            } else {
-                cx_debug!(target: TAG, self.id, "received ready = {:?}", ready);
-                // error or hup
-                self.close(selector);
             }
-            if self.closed {
-                // on_ready is not called from the router, so the connection must remove itself
-                self.remove_from_router();
+            if event.is_readable() || event.is_read_closed() || event.is_error() {
+                while !self.closed && self.may_read() {
+                    if self.process_receive(selector).is_err() {
+                        break;
+                    }
+                }
             }
         }
-        Ok(())
+        if self.closed {
+            self.remove_from_router();
+        } else {
+            self.update_interests(selector);
+        }
     }
 
-    // return Err(err) with err.kind() == io::ErrorKind::WouldBlock on spurious event
+    // Only WouldBlock escapes these helpers. Fatal errors close the route.
     fn process_send(&mut self, selector: &mut Selector) -> io::Result<()> {
-        match self.client_to_network.write_to(&mut self.stream) {
+        match retry_on_intr!(self.client_to_network.write_to(&mut self.stream)) {
             Ok(w) => {
                 if w != 0 {
                     self.tcb.acknowledgement_number += Wrapping(w as u32);
@@ -263,7 +248,7 @@ impl TcpConnection {
                             self.id,
                             "No more pending data, process the pending FIN"
                         );
-                        self.do_handle_fin(selector, &mut client.channel());
+                        self.do_handle_fin(selector, client.channel());
                     } else {
                         cx_debug!(
                             target: TAG,
@@ -298,48 +283,30 @@ impl TcpConnection {
 
     // return Err(err) with err.kind() == io::ErrorKind::WouldBlock on spurious event
     fn process_receive(&mut self, selector: &mut Selector) -> io::Result<()> {
-        assert!(
-            self.packet_for_client_length.is_none(),
-            "A pending packet was not sent"
-        );
-        let remaining_client_window = self.tcb.remaining_client_window();
-        assert!(
-            remaining_client_window > 0,
-            "process_received() must not be called when window == 0"
-        );
-        let max_payload_length =
-            Some(cmp::min(remaining_client_window, MAX_PAYLOAD_LENGTH) as usize);
+        let client_rc = self.client.upgrade().expect("Expected client not found");
+        // Defer the read itself. The kernel retains the payload until the tunnel
+        // drains, so ACKs cannot overwrite it in the shared packetizer.
+        if client_rc.borrow_mut().channel().full() {
+            self.read_paused = true;
+            client_rc.borrow_mut().pause_reader(self.self_weak.clone());
+            return Ok(());
+        }
+        let limit = cmp::min(self.tcb.remaining_client_window(), MAX_PAYLOAD_LENGTH);
         Self::update_headers(
             &mut self.network_to_client,
             &self.tcb,
             tcp_header::FLAG_ACK | tcp_header::FLAG_PSH,
         );
-        match self
+        match retry_on_intr!(self
             .network_to_client
-            .packetize_read(&mut self.stream, max_payload_length)
+            .packetize_read(&mut self.stream, Some(limit as usize)))
         {
-            Ok(Some(ipv4_packet)) => {
-                match Self::send_to_client(&self.client, selector, &ipv4_packet) {
-                    Ok(_) => {
-                        let len = ipv4_packet.payload().unwrap().len();
-                        cx_debug!(
-                            target: TAG,
-                            self.id,
-                            "Packet ({} bytes) sent to client {}",
-                            len,
-                            self.tcb.numbers()
-                        );
-                        self.tcb.sequence_number += Wrapping(len as u32);
-                    }
-                    Err(_) => {
-                        // ask to the client to pull when its buffer is not full
-                        let client_rc = self.client.upgrade().expect("Expected client not found");
-                        let mut client = client_rc.borrow_mut();
-                        let self_rc = self.self_weak.upgrade().unwrap();
-                        client.register_pending_packet_source(self_rc);
-                        self.packet_for_client_length = Some(ipv4_packet.length());
-                    }
-                };
+            Ok(Some(packet)) => {
+                client_rc
+                    .borrow_mut()
+                    .channel()
+                    .send_to_client(selector, &packet);
+                self.tcb.sequence_number += Wrapping(packet.payload().unwrap().len() as u32);
             }
             Ok(None) => {
                 self.eof(selector);
@@ -364,21 +331,28 @@ impl TcpConnection {
     }
 
     fn process_connect(&mut self, selector: &mut Selector) {
-        assert_eq!(self.tcb.state, TcpState::SynSent);
+        // Writable can also mean a refused or still-pending nonblocking connect.
+        let result = self.stream.take_error().and_then(|error| match error {
+            Some(error) => Err(error),
+            None => self.stream.peer_addr().map(|_| ()),
+        });
+        if let Err(e) = result {
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotConnected | io::ErrorKind::WouldBlock
+            ) {
+                return;
+            }
+            cx_debug!(target: TAG, self.id, "Connect failed: {}", e);
+            self.tcb.sequence_number = Wrapping(0);
+            self.send_empty_packet_to_client(selector, tcp_header::FLAG_RST | tcp_header::FLAG_ACK);
+            self.close(selector);
+            return;
+        }
         self.tcb.state = TcpState::SynReceived;
         cx_debug!(target: TAG, self.id, "State = {:?}", self.tcb.state);
         self.send_empty_packet_to_client(selector, tcp_header::FLAG_SYN | tcp_header::FLAG_ACK);
         self.tcb.sequence_number += Wrapping(1); // SYN counts for 1 byte
-    }
-
-    fn send_to_client(
-        client: &Weak<RefCell<Client>>,
-        selector: &mut Selector,
-        ipv4_packet: &Ipv4Packet,
-    ) -> io::Result<()> {
-        let client_rc = client.upgrade().expect("Expected client not found");
-        let mut client = client_rc.borrow_mut();
-        client.send_to_client(selector, &ipv4_packet)
     }
 
     /// Borrow self.client and send empty packet to it
@@ -387,7 +361,7 @@ impl TcpConnection {
     fn send_empty_packet_to_client(&mut self, selector: &mut Selector, flags: u16) {
         let client_rc = self.client.upgrade().expect("Expected client not found");
         let mut client = client_rc.borrow_mut();
-        self.reply_empty_packet_to_client(selector, &mut client.channel(), flags)
+        self.reply_empty_packet_to_client(selector, client.channel(), flags)
     }
 
     /// Send empty packet to the client channel (that already borrows the client)
@@ -406,15 +380,7 @@ impl TcpConnection {
             &self.tcb,
             flags,
         );
-        if let Err(err) = client_channel.send_to_client(selector, &ipv4_packet) {
-            // losing such an empty packet will not break the TCP connection
-            cx_warn!(
-                target: TAG,
-                self.id,
-                "Cannot send packet to client: {}",
-                err
-            );
-        }
+        client_channel.send_to_client(selector, &ipv4_packet);
     }
 
     fn eof(&mut self, selector: &mut Selector) {
@@ -521,15 +487,22 @@ impl TcpConnection {
                 tcp_header.acknowledgement_number()
             );
 
-            self.handle_ack(selector, client_channel, ipv4_packet);
+            if !self.handle_ack(ipv4_packet) {
+                // A FIN following unaccepted data must also wait for retransmission.
+                return;
+            }
         }
 
         if tcp_header.is_fin() {
             self.handle_fin(selector, client_channel);
         }
 
-        if let Some(fin_sequence_number) = self.tcb.fin_sequence_number {
-            if tcp_header.acknowledgement_number() == fin_sequence_number + 1 {
+        if let Some(fin_sequence_number) = self
+            .tcb
+            .fin_sequence_number
+            .filter(|_| tcp_header.is_ack() && !self.closed)
+        {
+            if tcp_header.acknowledgement_number() == fin_sequence_number.wrapping_add(1) {
                 cx_debug!(target: TAG, self.id, "Received ACK of FIN");
                 self.handle_fin_ack(selector);
             }
@@ -620,17 +593,14 @@ impl TcpConnection {
         self.tcb.acknowledgement_number += Wrapping(1); // received FIN counts for 1 byte
 
         if self.tcb.state == TcpState::Established {
-            self.reply_empty_packet_to_client(
-                selector,
-                client_channel,
-                tcp_header::FLAG_FIN | tcp_header::FLAG_ACK,
-            );
-            self.tcb.fin_sequence_number = Some(self.tcb.sequence_number.0);
-            self.tcb.sequence_number += Wrapping(1); // FIN counts for 1 byte
-                                                     // the connection will be closed by RAII, so switch immediately to LastAck
-                                                     // (bypass CloseWait)
-            self.tcb.state = TcpState::LastAck;
-            cx_debug!(target: TAG, self.id, "State = {:?}", self.tcb.state);
+            // Half-close after flushing the upload. The peer may still send a response.
+            if self.stream.shutdown(Shutdown::Write).is_err() {
+                self.reply_empty_packet_to_client(selector, client_channel, tcp_header::FLAG_RST);
+                self.close(selector);
+                return;
+            }
+            self.reply_empty_packet_to_client(selector, client_channel, tcp_header::FLAG_ACK);
+            self.tcb.state = TcpState::CloseWait;
         } else if self.tcb.state == TcpState::FinWait1 {
             self.reply_empty_packet_to_client(selector, client_channel, tcp_header::FLAG_ACK);
             self.tcb.state = TcpState::Closing;
@@ -664,17 +634,10 @@ impl TcpConnection {
         }
     }
 
-    fn handle_ack(
-        &mut self,
-        _selector: &mut Selector,
-        _client_channel: &mut ClientChannel,
-        ipv4_packet: &Ipv4Packet,
-    ) {
+    fn handle_ack(&mut self, ipv4_packet: &Ipv4Packet) -> bool {
         cx_debug!(target: TAG, self.id, "handle_ack()");
         if self.tcb.state == TcpState::SynReceived {
             self.tcb.state = TcpState::Established;
-            cx_debug!(target: TAG, self.id, "State = {:?}", self.tcb.state);
-            return;
         }
 
         if log_enabled!(target: TAG, Level::Trace) {
@@ -689,16 +652,17 @@ impl TcpConnection {
         let payload = ipv4_packet.payload().expect("No payload");
         if payload.is_empty() {
             // no data to transmit
-            return;
+            return true;
         }
 
         if self.client_to_network.remaining() < payload.len() {
             cx_warn!(target: TAG, self.id, "Not enough space, dropping packet");
-            return;
+            return false;
         }
 
         self.client_to_network.read_from(payload);
         // data will be ACKed once written to the network socket
+        true
     }
 
     fn create_empty_response_packet<'a>(
@@ -731,26 +695,24 @@ impl TcpConnection {
     }
 
     fn update_interests(&mut self, selector: &mut Selector) {
-        assert!(!self.closed);
-        let mut ready = Ready::empty();
-        if self.tcb.state == TcpState::SynSent {
-            // waiting for connectable
-            ready = Ready::writable()
-        } else {
-            if self.may_read() {
-                ready |= Ready::readable()
-            }
-            if self.may_write() {
-                ready |= Ready::writable()
-            }
-        }
-        cx_debug!(target: TAG, self.id, "interests: {:?}", ready);
-        if self.interests != ready {
-            // interests must be changed
-            self.interests = ready;
-            selector
-                .reregister(&self.stream, self.token, ready, PollOpt::level())
-                .expect("Cannot register on poll");
+        let interest = match (
+            self.may_read(),
+            self.tcb.state == TcpState::SynSent || self.may_write(),
+        ) {
+            (true, true) => Some(Interest::READABLE | Interest::WRITABLE),
+            (true, false) => Some(Interest::READABLE),
+            (false, true) => Some(Interest::WRITABLE),
+            (false, false) => None,
+        };
+        selector
+            .set_interest(&mut self.stream, self.token, interest)
+            .expect("Cannot change TCP interests");
+    }
+
+    pub fn resume_read(&mut self, selector: &mut Selector) {
+        if !self.closed {
+            self.read_paused = false;
+            self.update_interests(selector);
         }
     }
 
@@ -758,11 +720,7 @@ impl TcpConnection {
         if !self.tcb.state.is_connected() || self.tcb.state.is_closed() {
             return false;
         }
-        if self.packet_for_client_length.is_some() {
-            // a packet is already pending
-            return false;
-        }
-        self.tcb.remaining_client_window() > 0
+        !self.read_paused && self.tcb.remaining_client_window() > 0
     }
 
     fn may_write(&self) -> bool {
@@ -790,7 +748,7 @@ impl Connection for TcpConnection {
     fn close(&mut self, selector: &mut Selector) {
         cx_info!(target: TAG, self.id, "Close");
         self.closed = true;
-        if let Err(err) = selector.deregister(&self.stream, self.token) {
+        if let Err(err) = selector.deregister(&mut self.stream, self.token) {
             // do not panic, this can happen in mio
             // see <https://github.com/Genymobile/gnirehtet/issues/136>
             cx_warn!(
@@ -810,31 +768,5 @@ impl Connection for TcpConnection {
 
     fn is_closed(&self) -> bool {
         self.closed
-    }
-}
-
-impl PacketSource for TcpConnection {
-    fn get(&mut self) -> Option<Ipv4Packet<'_>> {
-        if let Some(len) = self.packet_for_client_length {
-            Some(self.network_to_client.inflate(len))
-        } else {
-            None
-        }
-    }
-
-    fn next(&mut self, selector: &mut Selector) {
-        let len = self
-            .packet_for_client_length
-            .expect("next() called on empty packet source");
-        cx_debug!(
-            target: TAG,
-            self.id,
-            "Deferred packet ({} bytes) sent to client {}",
-            len,
-            self.tcb.numbers()
-        );
-        self.tcb.sequence_number += Wrapping(u32::from(len));
-        self.packet_for_client_length = None;
-        self.update_interests(selector);
     }
 }

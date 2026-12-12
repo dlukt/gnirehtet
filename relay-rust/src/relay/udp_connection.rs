@@ -14,16 +14,14 @@
  * limitations under the License.
  */
 
-use log::*;
 use mio::net::UdpSocket;
-use mio::{Event, PollOpt, Ready, Token};
+use mio::{event::Event, Interest, Token};
 use std::cell::RefCell;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::rc::{Rc, Weak};
 use std::time::Instant;
 
-use super::binary;
 use super::client::{Client, ClientChannel};
 use super::connection::{Connection, ConnectionId};
 use super::datagram_buffer::DatagramBuffer;
@@ -41,7 +39,6 @@ pub struct UdpConnection {
     id: ConnectionId,
     client: Weak<RefCell<Client>>,
     socket: UdpSocket,
-    interests: Ready,
     token: Token,
     client_to_network: DatagramBuffer,
     network_to_client: Packetizer,
@@ -61,12 +58,11 @@ impl UdpConnection {
         cx_info!(target: TAG, id, "Open");
         let socket = Self::create_socket(&id)?;
         let packetizer = Packetizer::new(&ipv4_header, &transport_header);
-        let interests = Ready::readable();
+        let interests = Interest::READABLE;
         let rc = Rc::new(RefCell::new(Self {
             id,
             client,
             socket,
-            interests,
             token: Token(0), // default value, will be set afterwards
             client_to_network: DatagramBuffer::new(4 * MAX_PACKET_LENGTH),
             network_to_client: packetizer,
@@ -78,11 +74,10 @@ impl UdpConnection {
             let mut self_ref = rc.borrow_mut();
 
             let rc2 = rc.clone();
-            // must anotate selector type: https://stackoverflow.com/a/44004103/1987178
-            let handler =
-                move |selector: &mut Selector, event| rc2.borrow_mut().on_ready(selector, event);
-            let token =
-                selector.register(&self_ref.socket, handler, interests, PollOpt::level())?;
+            let handler = move |selector: &mut Selector, event: &Event| {
+                rc2.borrow_mut().on_ready(selector, event)
+            };
+            let token = selector.register(&mut self_ref.socket, handler, interests)?;
             self_ref.token = token;
         }
         Ok(rc)
@@ -90,7 +85,7 @@ impl UdpConnection {
 
     fn create_socket(id: &ConnectionId) -> io::Result<UdpSocket> {
         let autobind_addr = SocketAddr::new(Ipv4Addr::new(0, 0, 0, 0).into(), 0);
-        let udp_socket = UdpSocket::bind(&autobind_addr)?;
+        let udp_socket = UdpSocket::bind(autobind_addr)?;
         udp_socket.connect(id.rewritten_destination().into())?;
         Ok(udp_socket)
     }
@@ -102,138 +97,56 @@ impl UdpConnection {
         client.router().remove(self);
     }
 
-    fn on_ready(&mut self, selector: &mut Selector, event: Event) {
-        #[allow(clippy::match_wild_err_arm)]
-        match self.process(selector, event) {
-            Ok(_) => (),
-            Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => {
-                cx_debug!(target: TAG, self.id, "Spurious event, ignoring")
-            }
-            Err(_) => panic!("Unexpected unhandled error"),
+    fn on_ready(&mut self, selector: &mut Selector, event: &Event) {
+        if let Err(e) = self.process(selector, event) {
+            cx_warn!(target: TAG, self.id, "UDP socket error: {}", e);
+            self.close(selector);
+            self.remove_from_router();
+        } else {
+            self.update_interests(selector);
         }
     }
 
-    // return Err(err) with err.kind() == io::ErrorKind::WouldBlock on spurious event
-    fn process(&mut self, selector: &mut Selector, event: Event) -> io::Result<()> {
-        if !self.closed {
-            self.touch();
-            let ready = event.readiness();
-            if ready.is_readable() || ready.is_writable() {
-                if ready.is_writable() {
-                    self.process_send(selector)?;
+    fn process(&mut self, selector: &mut Selector, event: &Event) -> io::Result<()> {
+        if event.is_writable() || event.is_error() {
+            while !self.client_to_network.is_empty() {
+                match retry_on_intr!(self.client_to_network.write_to(&mut self.socket)) {
+                    Ok(()) => self.touch(),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => return Err(e),
                 }
-                if !self.closed && ready.is_readable() {
-                    self.process_receive(selector)?;
-                }
-                if !self.closed {
-                    self.update_interests(selector);
-                }
-            } else {
-                // error or hup
-                self.close(selector);
-            }
-            if self.closed {
-                // on_ready is not called from the router, so the connection must remove itself
-                self.remove_from_router();
             }
         }
-        Ok(())
-    }
-
-    // return Err(err) with err.kind() == io::ErrorKind::WouldBlock on spurious event
-    fn process_send(&mut self, selector: &mut Selector) -> io::Result<()> {
-        match self.write() {
-            Ok(_) => (),
-            Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => {
-                cx_debug!(target: TAG, self.id, "Spurious event, ignoring")
-            }
-            Err(err) => {
-                if err.kind() == io::ErrorKind::WouldBlock {
-                    // rethrow
-                    return Err(err);
-                }
-                cx_error!(
-                    target: TAG,
-                    self.id,
-                    "Cannot write: [{:?}] {}",
-                    err.kind(),
-                    err
-                );
-                self.close(selector);
-            }
-        }
-        Ok(())
-    }
-
-    // return Err(err) with err.kind() == io::ErrorKind::WouldBlock on spurious event
-    fn process_receive(&mut self, selector: &mut Selector) -> io::Result<()> {
-        match self.read(selector) {
-            Ok(_) => (),
-            Err(err) => {
-                if err.kind() == io::ErrorKind::WouldBlock {
-                    // rethrow
-                    return Err(err);
-                }
-                cx_error!(
-                    target: TAG,
-                    self.id,
-                    "Cannot read: [{:?}] {}",
-                    err.kind(),
-                    err
-                );
-                self.close(selector);
-            }
-        }
-        Ok(())
-    }
-
-    fn read(&mut self, selector: &mut Selector) -> io::Result<()> {
-        let ipv4_packet = self.network_to_client.packetize(&mut self.socket)?;
-        let client_rc = self.client.upgrade().expect("Expected client not found");
-        match client_rc
-            .borrow_mut()
-            .send_to_client(selector, &ipv4_packet)
-        {
-            Ok(_) => {
-                cx_debug!(
-                    target: TAG,
-                    self.id,
-                    "Packet ({} bytes) sent to client",
-                    ipv4_packet.length()
-                );
-                if log_enabled!(target: TAG, Level::Trace) {
-                    cx_trace!(
-                        target: TAG,
-                        self.id,
-                        "{}",
-                        binary::build_packet_string(ipv4_packet.raw())
-                    );
+        if event.is_readable() || event.is_error() {
+            let client = self.client.upgrade().expect("Expected client not found");
+            loop {
+                match retry_on_intr!(self.network_to_client.packetize(&mut self.socket)) {
+                    Ok(packet) => {
+                        let mut client = client.borrow_mut();
+                        if !client.channel().full() {
+                            client.channel().send_to_client(selector, &packet);
+                        } else {
+                            cx_debug!(target: TAG, self.id, "Tunnel full, dropping UDP datagram");
+                        }
+                        self.touch();
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => return Err(e),
                 }
             }
-            Err(_) => cx_warn!(target: TAG, self.id, "Cannot send to client, drop packet"),
         }
-        Ok(())
-    }
-
-    fn write(&mut self) -> io::Result<()> {
-        self.client_to_network.write_to(&mut self.socket)?;
         Ok(())
     }
 
     fn update_interests(&mut self, selector: &mut Selector) {
-        let ready = if self.client_to_network.is_empty() {
-            Ready::readable()
+        let interest = if self.client_to_network.is_empty() {
+            Interest::READABLE
         } else {
-            Ready::readable() | Ready::writable()
+            Interest::READABLE | Interest::WRITABLE
         };
-        cx_debug!(target: TAG, self.id, "interests: {:?}", ready);
-        if self.interests != ready {
-            // interests must be changed
-            self.interests = ready;
-            selector
-                .reregister(&self.socket, self.token, ready, PollOpt::level())
-                .expect("Cannot register on poll");
-        }
+        selector
+            .set_interest(&mut self.socket, self.token, Some(interest))
+            .expect("Cannot update UDP interests");
     }
 
     fn touch(&mut self) {
@@ -271,7 +184,7 @@ impl Connection for UdpConnection {
     fn close(&mut self, selector: &mut Selector) {
         cx_info!(target: TAG, self.id, "Close");
         self.closed = true;
-        if let Err(err) = selector.deregister(&self.socket, self.token) {
+        if let Err(err) = selector.deregister(&mut self.socket, self.token) {
             // do not panic, this can happen in mio
             // see <https://github.com/Genymobile/gnirehtet/issues/136>
             cx_warn!(

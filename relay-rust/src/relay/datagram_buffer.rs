@@ -73,13 +73,10 @@ impl DatagramBuffer {
             !self.is_empty(),
             "DatagramBuffer.write_to() called while empty"
         );
-        let length = self.read_length() as usize;
-        let source_slice = &self.buf[self.tail..self.tail + length];
-        self.tail += length;
-        if self.tail >= self.circular_buffer_length {
-            self.tail = 0;
-        }
-        let w = destination.send(source_slice)?;
+        // Commit only after a successful send. WouldBlock must preserve the frame.
+        let start = self.tail + HEADER_LENGTH;
+        let length = BigEndian::read_u16(&self.buf[self.tail..start]) as usize;
+        let w = destination.send(&self.buf[start..start + length])?;
         if w != length {
             error!(
                 target: TAG,
@@ -89,6 +86,10 @@ impl DatagramBuffer {
                 io::ErrorKind::Other,
                 "Cannot write the whole datagram",
             ));
+        }
+        self.tail = start + length;
+        if self.tail >= self.circular_buffer_length {
+            self.tail = 0;
         }
         Ok(())
     }
@@ -116,11 +117,6 @@ impl DatagramBuffer {
         Ok(())
     }
 
-    fn read_length(&mut self) -> u16 {
-        self.tail += 2;
-        BigEndian::read_u16(&self.buf[self.tail - 2..self.tail])
-    }
-
     fn write_length(&mut self, length: u16) {
         BigEndian::write_u16(&mut self.buf[self.head..self.head + 2], length);
         self.head += 2;
@@ -131,6 +127,26 @@ impl DatagramBuffer {
 mod tests {
     use super::*;
     use crate::relay::datagram::tests::MockDatagramSocket;
+
+    #[test]
+    fn would_block_preserves_datagram_and_following_frame() {
+        struct Blocked;
+        impl DatagramSender for Blocked {
+            fn send(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+        }
+        let mut queue = DatagramBuffer::new(32);
+        queue.read_from(b"first").unwrap();
+        queue.read_from(b"second").unwrap();
+        assert_eq!(
+            queue.write_to(&mut Blocked).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(read_datagram(&mut queue), b"first");
+        assert_eq!(read_datagram(&mut queue), b"second");
+        assert!(queue.is_empty());
+    }
 
     fn create_datagram(length: u8) -> Vec<u8> {
         (0..length).collect()
