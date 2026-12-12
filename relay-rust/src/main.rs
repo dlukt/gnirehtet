@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-extern crate chrono;
 extern crate ctrlc;
 #[macro_use]
 extern crate log;

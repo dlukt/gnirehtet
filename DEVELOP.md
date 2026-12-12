@@ -5,77 +5,79 @@
 
 ### Requirements
 
-You need the [Android SDK] (_Android Studio_) and the JDK 8 (`openjdk-8-jdk`).
+Use JDK 27, the checked-in Gradle 9.9.4 wrapper and Android Gradle Plugin
+9.5.3. Set `JAVA_HOME` and `ANDROID_HOME`, then install the SDK components
+with Android command-line tools:
 
-You also need the [Rust] environment to build the Rust version:
+    "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-37.2' 'build-tools;37.0.0' platform-tools
 
-```bash
-wget https://sh.rustup.rs -O rustup-init
-sh rustup-init
-```
+Install [rustup](https://rustup.rs/). The repository pins Rust 1.100.1.
+Use the committed lockfile when building.
 
-[Android SDK]: https://developer.android.com/studio/index.html
-[Rust]: https://www.rust-lang.org/
+### Build and test
 
-
-### Build
-
-#### Everything
-
-If `gradle` is installed on your computer:
-
-    gradle build
-
-Otherwise, you can call the [gradle wrapper]:
-
-    ./gradlew build
-
-This will build the Android application, the Java and Rust relay servers, both
-in debug and release versions.
-
-[gradle wrapper]: https://docs.gradle.org/current/userguide/gradle_wrapper.html
-
-
-#### Specific parts
-
-Several _gradle_ tasks are exposed in the root project. For instance:
-
- - `debugJava` and `releaseJava` build the Android application and the Java
-   relay server;
- - `debugRust` and `releaseRust` build the Android application and the Rust
-   relay server.
-
-Even if the Rust build tasks are exposed through `gradle` (which wraps calls to
-`cargo`), it is often more convenient to use `cargo` directly.
-
-For instance, to build a release version of the Rust relay server:
-
+    ./gradlew checkAll debugAll releaseAll
     cd relay-rust
-    cargo build --release
+    cargo clippy --locked --all-targets
+    cargo audit
 
-It will generate the binary in `target/release/gnirehtet`.
+Install cargo-audit with `cargo install cargo-audit --version 0.23.0 --locked`.
+Actions runs RustSec and OSV-Scanner 2.7.1 on pushes to master, pull requests
+and weekly. Run `osv-scanner scan source -r app relay-java` to check the JVM
+runtime, test and Checkstyle locks. After dependency changes, regenerate them
+with `./gradlew checkJava debugJava releaseJava --write-locks` and review the diff.
+These locks do not cover the Android Gradle Plugin classpath.
 
+The aggregate Gradle tasks run Android lint, Checkstyle, JVM tests, Rust
+formatting and Rust tests. For individual builds use `debugJava`, `releaseJava`,
+`debugRust` or `releaseRust`. The Java relay still targets Java 8 bytecode.
 
-#### Cross-compile the Rust relay server from Linux to Windows
+The Android app retains minimum API 21, target 29 and version code 9. It is
+sideloaded via adb. Lint reports the expired Play publishing target as a
+warning. Changing the target needs separate work on foreground services and
+notification intents. Testing downloads through the VPN does not establish
+eligibility to publish this APK on Play. When testing an existing version 9
+installation, explicitly install the new APK with the matching signing key.
+The relay checks the version code and can otherwise reuse the old client.
 
-To build `gnirehtet.exe` from Linux, install the cross-compile toolchain (on
-Debian):
+On Android 12, disable Wi-Fi and mobile data, start the relay and approve the
+VPN. Run `app/tests/check-vpn-network.sh` as the adb user. Repeat after USB
+reconnection. This check parses Android 12 dumpsys output and verifies the VPN
+is registered as its own underlying network. Test actual DNS, HTTP, HTTPS and
+a Play download separately.
 
-    sudo apt install gcc-mingw-w64-x86-64
-    rustup target add x86_64-pc-windows-gnu
+Mio stays on 0.6.23 because the selector uses level-triggered events and can
+pause a socket with an empty interest set. Newer Mio requires changes to
+event processing and backpressure. RustSec flags its transitive net2 as
+unmaintained (RUSTSEC-2020-0016). The Windows compiler also warns about
+future incompatibility in net2.
 
-Add the following lines to `~/.cargo/config`:
+### Release packages
 
-    [target.x86_64-pc-windows-gnu]
-    linker = "x86_64-w64-mingw32-gcc"
-    ar = "x86_64-w64-mingw32-gcc-ar"
+Use Python 3.9+ and a clean checkout. Set `RELEASE_STORE_FILE` (absolute
+path), `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS` and `RELEASE_KEY_PASSWORD`
+in your private `~/.gradle/gradle.properties`. Keep the signing key stable
+for upgrades. Without it, Gradle produces an unsigned release APK.
 
-Then build:
+On Linux, install `gcc-mingw-w64-x86-64` and run `./release` for Java, both
+static musl Linux binaries and Windows. Select a single platform with
+`./release --platform linux-arm64` or use `--help` for other choices. Build
+both macOS targets on a Mac with Xcode command line tools. To reuse one
+signed APK across hosts, pass `--apk /path/to/gnirehtet.apk` from the same
+revision. Each invocation writes ZIPs and a SHA256SUMS.txt for that invocation
+in dist/. The archives have stable names per commit, fixed timestamps, modes
+and entry order. Encrypted Play dependency metadata is disabled to keep the APK deterministic.
+Use the same RSA signing key and clean checkout for each build. Compiler, SDK,
+signing key and linker differences can change the inputs. macOS packages
+are not Developer ID signed or notarized.
 
-    cargo build --release --target=x86_64-pc-windows-gnu
-
-It will generate `target/x86_64-pc-windows-gnu/release/gnirehtet.exe`.
-
+GitHub Actions builds test packages with a debug APK. For distribution, run
+**Build and verify** manually on a trusted revision with **release** enabled.
+Set repository secrets `RELEASE_STORE_BASE64` (base64 keystore),
+`RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS` and `RELEASE_KEY_PASSWORD`.
+The workflow verifies one signed release APK and shares it across the five
+Rust builds. Download the artifacts and verify each checksum in its own
+directory. The workflow does not publish releases.
 
 ### Android Studio
 
