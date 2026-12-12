@@ -7,4 +7,4 @@ pluginManagement {
 }
 
 rootProject.name = "gnirehtet"
-include ':app', ':relay-java', ':relay-rust'
+include ':app', ':relay-rust'

@@ -23,14 +23,15 @@ Use the committed lockfile when building.
 
 Install cargo-audit with `cargo install cargo-audit --version 0.23.0 --locked`.
 Actions runs RustSec and OSV-Scanner 2.7.1 on pushes to master, pull requests
-and weekly. Run `osv-scanner scan source -r app relay-java` to check the JVM
+and weekly. Run `osv-scanner scan source -r app` to check the JVM
 runtime, test and Checkstyle locks. After dependency changes, regenerate them
-with `./gradlew checkJava debugJava releaseJava --write-locks` and review the diff.
+with `./gradlew :app:check :app:assembleDebug :app:assembleRelease --write-locks` and review the diff.
 These locks do not cover the Android Gradle Plugin classpath.
 
 The aggregate Gradle tasks run Android lint, Checkstyle, JVM tests, Rust
-formatting and Rust tests. For individual builds use `debugJava`, `releaseJava`,
-`debugRust` or `releaseRust`. The Java relay still targets Java 8 bytecode.
+formatting and Rust tests. For Android alone, use `:app:check`,
+`:app:assembleDebug` or `:app:assembleRelease`. For the relay alone, use
+`:relay-rust:check`, `:relay-rust:debug` or `:relay-rust:release`.
 
 The Android app retains minimum API 21, target 29 and version code 9. It is
 sideloaded via adb. Lint reports the expired Play publishing target as a
@@ -57,7 +58,7 @@ path), `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS` and `RELEASE_KEY_PASSWORD`
 in your private `~/.gradle/gradle.properties`. Keep the signing key stable
 for upgrades. Without it, Gradle produces an unsigned release APK.
 
-On Linux, install `gcc-mingw-w64-x86-64` and run `./release` for Java, both
+On Linux, install `gcc-mingw-w64-x86-64` and run `./release` for both
 static musl Linux binaries and Windows. Select a single platform with
 `./release --platform linux-arm64` or use `--help` for other choices. Build
 both macOS targets on a Mac with Xcode command line tools. To reuse one
@@ -81,9 +82,8 @@ directory. The workflow does not publish releases.
 
 To import the project in _Android Studio_: File → Import…
 
-From there, you can develop on the Android application and the Java relay
-server. You can also execute any _gradle_ tasks, and run the tests with visual
-results.
+You can edit the Java Android client, execute Gradle tasks and run tests
+from Android Studio.
 
 
 ## Overview
@@ -168,18 +168,11 @@ of [`IPPacketOutputStream`].
 
 ## Relay server
 
-The relay server comes in two flavors:
- - the **Java** version is a _Java 8_ project located in
-   [`relay-java/`](relay-java/);
- - the **Rust** version is a _Rust_ project located in
-   [`relay-rust/`](relay-rust/).
-
-It is implemented using [asynchronous I/O] (through [Java NIO] and [Rust mio]).
+The [Rust relay](relay-rust/) uses [asynchronous I/O] through [Rust mio].
 As a consequence, it is essentially monothreaded, so there is no need for
 synchronization to handle packets.
 
 [asynchronous I/O]: https://en.wikipedia.org/wiki/Asynchronous_I/O
-[Java NIO]: https://en.wikipedia.org/wiki/New_I/O_%28Java%29
 [Rust mio]: https://docs.rs/mio/1/mio/
 
 
@@ -193,20 +186,7 @@ There are different _socket channels_ registered to a unique _selector_:
 
 Initially, only the server socket _channel_ is registered.
 
-In **Java**, the _channels_ ([`SelectableChannel`][nio/SelectableChannel]) are
-registered to the _selector_ ([`Selector`][nio/Selector]) defined in
-[`Relay`][java/Relay], with their [`SelectionHandler`][java/SelectionHandler] as
-[attachment][nio/attachment] (for better decoupling). A [`Client`][java/Client]
-is created for every accepted _client_.
-
-[nio/Selector]: https://docs.oracle.com/javase/8/docs/api/java/nio/channels/Selector.html
-[nio/SelectableChannel]: https://docs.oracle.com/javase/8/docs/api/java/nio/channels/SelectableChannel.html
-[java/Relay]: relay-java/src/main/java/com/genymobile/gnirehtet/relay/Relay.java
-[java/SelectionHandler]: relay-java/src/main/java/com/genymobile/gnirehtet/relay/SelectionHandler.java
-[nio/attachment]: https://docs.oracle.com/javase/8/docs/api/java/nio/channels/SelectionKey.html#attachment--
-[java/Client]: relay-java/src/main/java/com/genymobile/gnirehtet/relay/Client.java
-
-In **Rust**, our own [`Selector`][rust/selector] class wraps the
+The [`Selector`][rust/selector] struct wraps the
 [`Poll`][mio/Poll] from _mio_ to expose an API accepting event handlers instead
 of low-level [tokens][mio/Token]. The _selector_ instance is created in
 [`Relay`][rust/relay]. The _channels_ are called _"handles"_ in _mio_; they are
@@ -248,28 +228,18 @@ first _read_ will fail.
 
 ### Packets
 
-A class representing an _IPv4 packet_
-([`IPv4Packet`][java/IPv4Packet] | [`Ipv4Packet`][rust/ipv4-packet]) provides a
+[`Ipv4Packet`][rust/ipv4-packet] provides a
 structured view to read and write packet data, which is physically stored in the
 buffers (the little squares on the schema). Since we handle one packet at a time
 with asynchronous I/O, there is no need to copy or synchronize access to the
 packets data: the packets just point to the buffer where they are stored.
 
-[java/IPv4Packet]: relay-java/src/main/java/com/genymobile/gnirehtet/relay/IPv4Packet.java
 [rust/ipv4-packet]: relay-rust/src/relay/ipv4\_packet.rs
 
 Each packet contains an instance of _IPv4 headers_ and _transport headers_
 (which might be _TCP_ or _UDP_ headers).
 
-In **Java**, this is straightforward: [`IPv4Header`][java/IPv4Header],
-[`TCPHeader`][java/TCPHeader] and [`UDPHeader`][java/UDPHeader] just share a
-slice of the raw packet buffer.
-
-[java/IPv4Header]: relay-java/src/main/java/com/genymobile/gnirehtet/relay/IPv4Header.java
-[java/TCPHeader]: relay-java/src/main/java/com/genymobile/gnirehtet/relay/TCPHeader.java
-[java/UDPHeader]: relay-java/src/main/java/com/genymobile/gnirehtet/relay/UDPHeader.java
-
-In **Rust**, the borrowing rules prevent to share a mutable reference.
+Rust restricts shared mutable references.
 Therefore, _header data_ classes (`*HeaderData`) are used to store the fields,
 and lifetime-bound views (`*Header<'a>` and `*HeaderMut<'a>`) reference both
 the raw array and the _header data_:
@@ -305,7 +275,7 @@ dispatch calls to _UDP_ and _TCP_ header classes:
 ### Router
 
 Each _client_ holds a _router_
-([`Router`][java/Router] | [`Router`][rust/router]), responsible for sending the
+([`Router`][rust/router]), responsible for sending the
 packets to the right _connection_, identified by these 5 properties available in
 the IP and transport headers:
 
@@ -316,27 +286,19 @@ the IP and transport headers:
  - destination port
 
 These identifiers are stored in a _connection id_
-([`ConnectionId`][java/ConnectionId] | [`ConnectionId`][rust/connection]),
+([`ConnectionId`][rust/connection]),
 used as a key to find or create the associated _connection_.
 
-[java/Router]: relay-java/src/main/java/com/genymobile/gnirehtet/relay/Router.java
-[java/ConnectionId]: relay-java/src/main/java/com/genymobile/gnirehtet/relay/ConnectionId.java
-[rust/Router]: relay-rust/src/relay/router.rs
+[rust/router]: relay-rust/src/relay/router.rs
 [rust/connection]: relay-rust/src/relay/connection.rs
 
 
 ### Connections
 
-A _connection_ ([`Connection`][java/Connection] |
-[`Connection`][rust/connection]) is either a _TCP connection_
-([`TCPConnection`][java/TCPConnection] | [`TcpConnection`][rust/tcp-connection])
-or a _UDP connection_ ([`UDPConnection`][java/UDPConnection] |
-[`UdpConnection`][rust/udp-connection]) to the requested destination. It
-registers its own _channel_ to the _selector_.
+A [`Connection`][rust/connection] is either a [`TcpConnection`][rust/tcp-connection]
+or a [`UdpConnection`][rust/udp-connection]. Each connection registers its own
+channel with the selector.
 
-[java/Connection]: relay-java/src/main/java/com/genymobile/gnirehtet/relay/Connection.java
-[java/TCPConnection]: relay-java/src/main/java/com/genymobile/gnirehtet/relay/TCPConnection.java
-[java/UDPConnection]: relay-java/src/main/java/com/genymobile/gnirehtet/relay/UDPConnection.java
 [rust/connection]: relay-rust/src/relay/connection.rs
 [rust/tcp-connection]: relay-rust/src/relay/tcp\_connection.rs
 [rust/udp-connection]: relay-rust/src/relay/udp\_connection.rs
@@ -350,11 +312,9 @@ in such a way as to ensure a correct end-to-end communication.
 
 [RFC 793]: https://tools.ietf.org/html/rfc793
 
-A _packetizer_ ([`Packetizer`][java/Packetizer] |
-[`Packetizer`][rust/packetizer]) converts from level 5 to level 3 by appending
+A _packetizer_ ([`Packetizer`][rust/packetizer]) converts from level 5 to level 3 by appending
 correct IP and transport headers.
 
-[java/Packetizer]: relay-java/src/main/java/com/genymobile/gnirehtet/relay/Packetizer.java
 [rust/packetizer]: relay-rust/src/relay/packetizer.rs
 
 
@@ -415,9 +375,6 @@ retransmission mechanism**.
 
 [contraposition]: https://en.wikipedia.org/wiki/Contraposition
 
-The Java relay uses [interestOps][nio/interestOps] and pulls pending packets
-from [PacketSource][java/PacketSource] when the client buffer drains.
-
 The Rust relay defers TCP reads at the socket. When the tunnel output queue
 reaches 16 maximum IPv4 packets, the relay pauses TCP readers and stops
 accepting more input from the tunnel. Control packets from operations already
@@ -429,9 +386,6 @@ Only payload bytes queued for the device advance the outgoing TCP data
 sequence. In the other direction, the relay acknowledges bytes as the network
 socket accepts them. SYN and FIN each consume one sequence number. UDP retains
 datagram boundaries across blocked writes and remains best effort under load.
-
-[nio/interestOps]: https://developer.android.com/reference/java/nio/channels/SelectionKey.html#interestOps%28int%29
-[java/PacketSource]: relay-java/src/main/java/com/genymobile/gnirehtet/relay/PacketSource.java
 
 
 ## Hack
