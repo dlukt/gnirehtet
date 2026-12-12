@@ -22,6 +22,7 @@ import android.net.ConnectivityManager;
 import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.Handler;
@@ -47,11 +48,21 @@ public class GnirehtetService extends VpnService {
     // magic value: higher (like 0x8000 or 0xffff) or lower (like 1500) values show poorer performances
     private static final int MTU = 0x4000;
 
+    private static final int NETWORK_RETRY_DELAY_MS = 100;
+    private static final int MAX_NETWORK_RETRIES = 10;
+
     private final Notifier notifier = new Notifier(this);
     private final Handler handler = new RelayTunnelConnectionStateHandler(this);
 
     private ParcelFileDescriptor vpnInterface = null;
     private Forwarder forwarder;
+    private int networkRetries;
+    private final Runnable retryNetwork = new Runnable() {
+        @Override
+        public void run() {
+            setVpnAsUnderlyingNetwork();
+        }
+    };
 
     public static void start(Context context, VpnConfiguration config) {
         Intent intent = new Intent(context, GnirehtetService.class);
@@ -147,20 +158,29 @@ public class GnirehtetService extends VpnService {
             return false;
         }
 
-        setAsUndernlyingNetwork();
+        networkRetries = 0;
+        setVpnAsUnderlyingNetwork();
         return true;
     }
 
-    @SuppressWarnings("checkstyle:MagicNumber")
-    private void setAsUndernlyingNetwork() {
-        if (Build.VERSION.SDK_INT >= 22) {
-            Network vpnNetwork = findVpnNetwork();
-            if (vpnNetwork != null) {
-                // so that applications knows that network is available
-                setUnderlyingNetworks(new Network[] {vpnNetwork});
-            }
+    private void setVpnAsUnderlyingNetwork() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP_MR1) {
+            return;
+        }
+
+        // Without Wi-Fi or mobile data, legacy getActiveNetworkInfo() may otherwise
+        // return null even when the VPN is validated, leaving Play downloads pending.
+        Network vpnNetwork = findVpnNetwork();
+        if (vpnNetwork != null && setUnderlyingNetworks(new Network[] {vpnNetwork})) {
+            return;
+        }
+
+        // establish() can return before ConnectivityManager publishes the VPN.
+        if (networkRetries < MAX_NETWORK_RETRIES) {
+            ++networkRetries;
+            handler.postDelayed(retryNetwork, NETWORK_RETRY_DELAY_MS);
         } else {
-            Log.w(TAG, "Cannot set underlying network, API version " + Build.VERSION.SDK_INT + " < 22");
+            Log.w(TAG, "Could not set VPN as underlying network");
         }
     }
 
@@ -168,7 +188,14 @@ public class GnirehtetService extends VpnService {
         ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
         Network[] networks = cm.getAllNetworks();
         for (Network network : networks) {
+            NetworkCapabilities capabilities = cm.getNetworkCapabilities(network);
+            if (capabilities == null || !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                continue;
+            }
             LinkProperties linkProperties = cm.getLinkProperties(network);
+            if (linkProperties == null) {
+                continue;
+            }
             List<LinkAddress> addresses = linkProperties.getLinkAddresses();
             for (LinkAddress addr : addresses) {
                 if (addr.getAddress().equals(VPN_ADDRESS)) {
@@ -190,6 +217,7 @@ public class GnirehtetService extends VpnService {
             return;
         }
 
+        handler.removeCallbacks(retryNetwork);
         notifier.stop();
 
         try {
