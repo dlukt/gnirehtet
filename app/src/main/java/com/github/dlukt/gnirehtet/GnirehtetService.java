@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package com.genymobile.gnirehtet;
+package com.github.dlukt.gnirehtet;
 
 import android.content.Context;
 import android.content.Intent;
@@ -38,8 +38,8 @@ public class GnirehtetService extends VpnService {
 
     public static final boolean VERBOSE = false;
 
-    private static final String ACTION_START_VPN = "com.genymobile.gnirehtet.START_VPN";
-    private static final String ACTION_CLOSE_VPN = "com.genymobile.gnirehtet.CLOSE_VPN";
+    private static final String ACTION_START_VPN = "com.github.dlukt.gnirehtet.START_VPN";
+    private static final String ACTION_CLOSE_VPN = "com.github.dlukt.gnirehtet.CLOSE_VPN";
     private static final String EXTRA_VPN_CONFIGURATION = "vpnConfiguration";
 
     private static final String TAG = GnirehtetService.class.getSimpleName();

@@ -33,7 +33,7 @@ use std::thread;
 use std::time::Duration;
 
 const TAG: &str = "Main";
-const REQUIRED_APK_VERSION_CODE: &str = "9";
+const REQUIRED_APK_VERSION_CODE: &str = "11";
 
 #[inline]
 fn get_adb_path() -> String {
@@ -347,7 +347,7 @@ fn cmd_install(serial: Option<&str>) -> Result<(), CommandExecutionError> {
 
 fn cmd_uninstall(serial: Option<&str>) -> Result<(), CommandExecutionError> {
     info!(target: TAG, "Uninstalling gnirehtet client...");
-    exec_adb(serial, vec!["uninstall", "com.genymobile.gnirehtet"])
+    exec_adb(serial, vec!["uninstall", "com.github.dlukt.gnirehtet"])
 }
 
 fn cmd_reinstall(serial: Option<&str>) -> Result<(), CommandExecutionError> {
@@ -422,9 +422,9 @@ fn cmd_start(
         "am",
         "start",
         "-a",
-        "com.genymobile.gnirehtet.START",
+        "com.github.dlukt.gnirehtet.START",
         "-n",
-        "com.genymobile.gnirehtet/.GnirehtetActivity",
+        "com.github.dlukt.gnirehtet/.GnirehtetActivity",
     ];
     if let Some(dns_servers) = dns_servers {
         adb_args.append(&mut vec!["--esa", "dnsServers", dns_servers]);
@@ -460,9 +460,9 @@ fn cmd_stop(serial: Option<&str>) -> Result<(), CommandExecutionError> {
             "am",
             "start",
             "-a",
-            "com.genymobile.gnirehtet.STOP",
+            "com.github.dlukt.gnirehtet.STOP",
             "-n",
-            "com.genymobile.gnirehtet/.GnirehtetActivity",
+            "com.github.dlukt.gnirehtet/.GnirehtetActivity",
         ],
     )
 }
@@ -537,7 +537,7 @@ fn must_install_client(serial: Option<&str>) -> Result<bool, CommandExecutionErr
     info!(target: TAG, "Checking gnirehtet client...");
     let args = create_adb_args(
         serial,
-        vec!["shell", "dumpsys", "package", "com.genymobile.gnirehtet"],
+        vec!["shell", "dumpsys", "package", "com.github.dlukt.gnirehtet"],
     );
     let adb = get_adb_path();
     debug!(target: TAG, "Execute: {:?} {:?}", adb, args);

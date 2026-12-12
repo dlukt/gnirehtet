@@ -1,4 +1,4 @@
-package com.genymobile.gnirehtet;
+package com.github.dlukt.gnirehtet;
 
 import android.annotation.TargetApi;
 import android.app.Notification;

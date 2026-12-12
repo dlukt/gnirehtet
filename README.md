@@ -1,4 +1,4 @@
-# Gnirehtet (v2.5.1)
+# Gnirehtet (v3.0.0)
 
 This project provides **reverse tethering** over `adb` for Android: it
 allows devices to use the internet connection of the computer they are plugged
@@ -13,8 +13,11 @@ support [IPv6] (yet?).
 [IPv4]: https://en.wikipedia.org/wiki/IPv4
 [IPv6]: https://en.wikipedia.org/wiki/IPv6
 
-_**This project is not actively maintained anymore, only major blockers (like
-build issues) are fixed. It should still work, though.**_
+This is the first independent stable release of [dlukt's fork](https://github.com/dlukt/gnirehtet)
+of [Genymobile's Gnirehtet](https://github.com/Genymobile/gnirehtet).
+The new Android package is `com.github.dlukt.gnirehtet` (version code 11).
+It installs alongside earlier distributions. Stop any previous relay and VPN
+before starting this version. Android will ask for VPN permission again.
 
 
 ## Requirements
@@ -47,37 +50,29 @@ Make sure you [enabled adb debugging][enable-adb] on your device(s).
 [platform-tools-windows]: https://dl.google.com/android/repository/platform-tools-latest-windows.zip
 
 
-## Get the app
+## Install v3.0.0
 
-### Homebrew
+Once published, download `SHA256SUMS.txt` and the ZIP for your computer from
+[GitHub Releases](https://github.com/dlukt/gnirehtet/releases).
+For pre-release builds see the [packaging guide](DEVELOP.md#release-packages).
 
-If you use [Homebrew](https://brew.sh/), getting up and running is very quick.
-To install the Rust version:
+| Computer | Archive |
+| --- | --- |
+| Linux x86-64 | `gnirehtet-rust-linux-amd64-v3.0.0.zip` |
+| Linux ARM64 (including Raspberry Pi OS 64-bit) | `gnirehtet-rust-linux-arm64-v3.0.0.zip` |
+| Windows x86-64 | `gnirehtet-rust-windows-amd64-v3.0.0.zip` |
+| macOS Intel | `gnirehtet-rust-macos-amd64-v3.0.0.zip` |
+| macOS Apple silicon | `gnirehtet-rust-macos-arm64-v3.0.0.zip` |
 
-```
-brew install gnirehtet
-```
+Compare the ZIP's SHA-256 with its entry in `SHA256SUMS.txt`. Use
+`sha256sum <archive>` on Linux, `shasum -a 256 <archive>` on macOS, or
+`Get-FileHash <archive> -Algorithm SHA256` in PowerShell. Extract it into a
+new folder and open a terminal there. Keep the relay and signed APK together.
+Confirm the phone shows as `device` in `adb devices`, then run
+`./gnirehtet install` (`.\gnirehtet.exe install` on Windows).
+The simple run command below also installs the client automatically.
 
-### Download
-
-This fork builds native packages for Linux (AMD64 and ARM64), Windows
-(AMD64) and macOS (AMD64 and ARM64). See the [build and packaging
-instructions](DEVELOP.md#release-packages) for this revision.
-
-The following downloads are older upstream builds. Extract the archive
-for your platform before running Gnirehtet.
-
- - **Linux:** [`gnirehtet-rust-linux64-v2.5.1.zip`][direct-rust-linux64]  
-   (SHA-256: _dee55499ca4fef00ce2559c767d2d8130163736d43fdbce753e923e75309c275_)
- - **Windows:** [`gnirehtet-rust-win64-v2.5.1.zip`][direct-rust-win64]  
-   (SHA-256: _7f5b1063e7895182aa60def1437e50363c3758144088dcd079037bb7c3c46a1c_)
- - **MacOS:** [`gnirehtet-rust-macos64-v2.2.1.zip`][direct-rust-macos64]
-   _(old release)_  
-   (SHA-256: _902103e6497f995e1e9b92421be212559950cca4a8b557e1f0403769aee06fc8_)
-
-[direct-rust-linux64]: https://github.com/Genymobile/gnirehtet/releases/download/v2.5.1/gnirehtet-rust-linux64-v2.5.1.zip
-[direct-rust-win64]: https://github.com/Genymobile/gnirehtet/releases/download/v2.5.1/gnirehtet-rust-win64-v2.5.1.zip
-[direct-rust-macos64]: https://github.com/Genymobile/gnirehtet/releases/download/v2.2.1/gnirehtet-rust-macos64-v2.2.1.zip
+Each archive includes LICENSE and NOTICE.
 
 The Linux and macOS archives contain:
  - `gnirehtet.apk`
@@ -169,13 +164,13 @@ To install the apk:
 To start a client:
 
     adb reverse localabstract:gnirehtet tcp:31416
-    adb shell am start -a com.genymobile.gnirehtet.START \
-        -n com.genymobile.gnirehtet/.GnirehtetActivity
+    adb shell am start -a com.github.dlukt.gnirehtet.START \
+        -n com.github.dlukt.gnirehtet/.GnirehtetActivity
 
 To stop a client:
 
-    adb shell am start -a com.genymobile.gnirehtet.STOP \
-        -n com.genymobile.gnirehtet/.GnirehtetActivity
+    adb shell am start -a com.github.dlukt.gnirehtet.STOP \
+        -n com.github.dlukt.gnirehtet/.GnirehtetActivity
 
 
 ## Environment variables

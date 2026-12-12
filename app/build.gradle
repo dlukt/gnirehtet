@@ -3,7 +3,7 @@ plugins {
 }
 
 android {
-    namespace = "com.genymobile.gnirehtet"
+    namespace = "com.github.dlukt.gnirehtet"
     compileSdk {
         version = release(37) {
             minorApiLevel = 2
@@ -12,11 +12,11 @@ android {
     buildToolsVersion = "37.0.0"
 
     defaultConfig {
-        applicationId = "com.genymobile.gnirehtet"
+        applicationId = "com.github.dlukt.gnirehtet"
         minSdk = 21
         targetSdk = 29
-        versionCode = 9
-        versionName = "2.5.1"
+        versionCode = 11
+        versionName = "3.0.0"
     }
     lint {
         // Installed via adb. Raising the target changes VPN and foreground service behavior.
@@ -37,4 +37,3 @@ dependencies {
 }
 
 apply from: "$project.rootDir/config/android-checkstyle.gradle"
-apply from: "$project.rootDir/config/android-signing.gradle"
