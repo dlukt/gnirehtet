@@ -110,10 +110,8 @@ jobs:
           - { platform: linux-amd64, os: ubuntu-24.04 }
           - { platform: linux-arm64, os: ubuntu-24.04 }
           - { platform: windows-amd64, os: ubuntu-24.04 }
-          - { platform: macos-amd64, os: macos-15 }
-          - { platform: macos-arm64, os: macos-15 }
     runs-on: ${{ matrix.os }}
-    steps:
+    steps: &package-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -132,6 +130,8 @@ jobs:
           cd dist
           shasum -a 256 -c SHA256SUMS.txt
           unzip -p ./*.zip '*/gnirehtet.apk' | cmp - ../gnirehtet.apk
+      - if: startsWith(matrix.platform, 'macos')
+        run: lipo relay-rust/target/*/release/gnirehtet -verify_arch ${{ matrix.platform == 'macos-arm64' && 'arm64' || 'x86_64' }}
       - if: startsWith(matrix.platform, 'linux')
         run: |
           file relay-rust/target/*/release/gnirehtet | grep -E 'static(ally|-pie) linked'
@@ -140,6 +140,25 @@ jobs:
           name: ${{ (github.ref_type == 'tag' || inputs.release) && 'release' || 'test' }}-${{ matrix.platform }}
           path: dist/
           if-no-files-found: error
+
+  # Separate dependency edges let either architecture finish independently.
+  macos-amd64:
+    needs: [android, rust, security]
+    runs-on: macos-26-intel
+    strategy:
+      matrix:
+        include:
+          - { platform: macos-amd64 }
+    steps: *package-steps
+
+  macos-arm64:
+    needs: [android, rust, security]
+    runs-on: macos-26
+    strategy:
+      matrix:
+        include:
+          - { platform: macos-arm64 }
+    steps: *package-steps
 
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag'
@@ -150,17 +169,51 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: release-*
-      - name: Verify all five packages and publish
+          pattern: 'release-[lw]*'
+      - name: Publish verified Linux and Windows packages
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          for target in linux-amd64 linux-arm64 windows-amd64 macos-amd64 macos-arm64; do
+          : > SHA256SUMS.txt
+          for target in linux-amd64 linux-arm64 windows-amd64; do
             bundle="gnirehtet-rust-$target-$GITHUB_REF_NAME.zip"
-            (cd "release-$target" && sha256sum -c SHA256SUMS.txt)
             cp "release-$target/$bundle" .
+            sha256sum "$bundle" > expected.txt
+            cmp "release-$target/SHA256SUMS.txt" expected.txt
+            cat expected.txt >> SHA256SUMS.txt
           done
-          cat release-*/SHA256SUMS.txt > SHA256SUMS.txt
+          test "$(wc -l < SHA256SUMS.txt)" -eq 3
           sha256sum -c SHA256SUMS.txt
+          status="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          notes="SHA256SUMS.txt covers Linux and Windows. macOS Intel and Apple silicon publish independently with matching .sha256 files after verification. For missing packages, check [pending or failed builds]($status)."
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Gnirehtet $GITHUB_REF_NAME" --generate-notes ./*.zip SHA256SUMS.txt
+            --title "Gnirehtet $GITHUB_REF_NAME" --generate-notes --notes "$notes" ./*.zip SHA256SUMS.txt
+
+  publish-macos-amd64:
+    needs: [publish, macos-amd64]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      PLATFORM: macos-amd64
+    steps: &publish-macos
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-${{ env.PLATFORM }}
+      - name: Verify and attach this macOS archive and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bundle="gnirehtet-rust-$PLATFORM-$GITHUB_REF_NAME.zip"
+          sha256sum "$bundle" > "$bundle.sha256"
+          cmp SHA256SUMS.txt "$bundle.sha256"
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "$bundle" "$bundle.sha256"
+
+  publish-macos-arm64:
+    needs: [publish, macos-arm64]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      PLATFORM: macos-arm64
+    steps: *publish-macos
