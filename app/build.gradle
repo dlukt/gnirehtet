@@ -22,6 +22,10 @@ android {
         // Installed via adb. Raising the target changes VPN and foreground service behavior.
         warning += "ExpiredTargetSdkVersion"
     }
+    // Encrypted dependency metadata adds random bytes to the APK signing block.
+    dependenciesInfo {
+        includeInApk = false
+    }
     buildFeatures {
         buildConfig = true
     }

@@ -60,7 +60,8 @@ both macOS targets on a Mac with Xcode command line tools. To reuse one
 signed APK across hosts, pass `--apk /path/to/gnirehtet.apk` from the same
 revision. Each invocation writes ZIPs and a SHA256SUMS.txt for that invocation
 in dist/. The archives have stable names per commit, fixed timestamps, modes
-and entry order. Identical inputs produce identical ZIPs. Compiler, SDK,
+and entry order. Encrypted Play dependency metadata is disabled to keep the APK deterministic.
+Use the same RSA signing key and clean checkout for each build. Compiler, SDK,
 signing key and linker differences can change the inputs. macOS packages
 are not Developer ID signed or notarized.
 
