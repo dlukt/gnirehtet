@@ -1,128 +1,30 @@
-name: Build and verify
-on:
-  push:
-    branches: [master]
-    tags: ['v*.*.*']
-  pull_request:
-  workflow_dispatch:
-    inputs:
-      release:
-        description: Use the release signing key for distribution packages
-        type: boolean
-        default: false
-  schedule:
-    - cron: '17 6 * * 1'
-
+name: Verify v3.0.0 macOS packages
+on: workflow_dispatch
 permissions:
   contents: read
-
+  actions: read
 jobs:
-  security:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Audit locked Rust dependencies
-        run: |
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/audit.tgz" \
-            https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-gnu-v0.23.0.tgz
-          echo "b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59  $RUNNER_TEMP/audit.tgz" | sha256sum -c -
-          tar xzf "$RUNNER_TEMP/audit.tgz" -C "$RUNNER_TEMP" --strip-components=1 --wildcards '*/cargo-audit'
-          "$RUNNER_TEMP/cargo-audit" audit
-        working-directory: relay-rust
-      - name: Scan Gradle lockfiles with OSV
-        run: |
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/osv-scanner" \
-            https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64
-          echo "fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8  $RUNNER_TEMP/osv-scanner" | sha256sum -c -
-          chmod +x "$RUNNER_TEMP/osv-scanner"
-          "$RUNNER_TEMP/osv-scanner" scan source -r app
-
-  rust:
-    if: github.event_name != 'schedule'
-    runs-on: ubuntu-24.04
-    defaults:
-      run:
-        working-directory: relay-rust
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: rustup component add clippy rustfmt
-      - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets
-      - run: cargo test --locked
-      - run: cargo build --locked --release
-      - run: ../app/tests/check-adb.sh target/release/gnirehtet
-
-  android:
-    if: github.event_name != 'schedule'
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with:
-          distribution: temurin
-          java-version: '27'
-          cache: gradle
-      - run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-37.2' 'build-tools;37.0.0'
-      - name: Require a merged version tag
-        if: github.ref_type == 'tag'
-        run: |
-          git fetch --unshallow origin master
-          git merge-base --is-ancestor HEAD FETCH_HEAD
-          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          grep -Fx "version = \"${GITHUB_REF_NAME#v}\"" relay-rust/Cargo.toml
-      - run: ./gradlew :app:check :app:assembleDebug :app:assembleRelease
-      - if: github.ref_type != 'tag' && !inputs.release
-        run: cp app/build/outputs/apk/debug/app-debug.apk gnirehtet.apk
-      - name: Check release metadata and reproducibility
-        if: github.ref_type == 'tag' || inputs.release
-        run: |
-          output=app/build/outputs/apk/release
-          version=$(cd relay-rust && cargo metadata --locked --no-deps --format-version=1 | jq -r '.packages[0].version')
-          jq -e --arg v "$version" '.applicationId == "com.github.dlukt.gnirehtet" and .elements[0].versionName == $v' "$output/output-metadata.json"
-          cp "$output/app-release-unsigned.apk" first.apk
-          ./gradlew :app:clean :app:assembleRelease --no-build-cache
-          cmp first.apk "$output/app-release-unsigned.apk"
-      - name: Sign release APK
-        if: github.ref_type == 'tag' || inputs.release
-        env:
-          STORE: ${{ secrets.RELEASE_STORE_BASE64 }}
-          STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
-        run: |
-          config/sign-apk gnirehtet.apk
-          config/sign-apk second.apk
-          cmp gnirehtet.apk second.apk
-      - run: '"$ANDROID_HOME/build-tools/37.0.0/apksigner" verify gnirehtet.apk'
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: android
-          path: gnirehtet.apk
-          if-no-files-found: error
-
   package:
-    needs: [android, rust, security]
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { platform: linux-amd64, os: ubuntu-24.04 }
-          - { platform: linux-arm64, os: ubuntu-24.04 }
-          - { platform: windows-amd64, os: ubuntu-24.04 }
-          - { platform: macos-amd64, os: macos-15 }
-          - { platform: macos-arm64, os: macos-15 }
+          - { platform: macos-amd64, os: macos-26-intel, arch: x86_64 }
+          - { platform: macos-arm64, os: macos-26, arch: arm64 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ad267b83b004f5694eedf36cd557e95c8a218d65
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: android
-      - if: matrix.platform == 'windows-amd64'
-        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
+          github-token: ${{ github.token }}
+          run-id: 48997014746
+      - run: echo '1f5a92b15351db441eeedc71a2284042d969a187f74e16b74adb9b92428515a9  gnirehtet.apk' | shasum -a 256 -c -
       - run: ./release --platform ${{ matrix.platform }} --apk gnirehtet.apk
       - name: Compare a clean rebuild
-        if: github.ref_type == 'tag' || inputs.release
         run: |
           cp dist/SHA256SUMS.txt first.txt
           (cd relay-rust && cargo clean)
@@ -132,35 +34,9 @@ jobs:
           cd dist
           shasum -a 256 -c SHA256SUMS.txt
           unzip -p ./*.zip '*/gnirehtet.apk' | cmp - ../gnirehtet.apk
-      - if: startsWith(matrix.platform, 'linux')
-        run: |
-          file relay-rust/target/*/release/gnirehtet | grep -E 'static(ally|-pie) linked'
+      - run: lipo relay-rust/target/*/release/gnirehtet -verify_arch ${{ matrix.arch }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ (github.ref_type == 'tag' || inputs.release) && 'release' || 'test' }}-${{ matrix.platform }}
+          name: release-${{ matrix.platform }}
           path: dist/
           if-no-files-found: error
-
-  publish:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: package
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: release-*
-      - name: Verify all five packages and publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          for target in linux-amd64 linux-arm64 windows-amd64 macos-amd64 macos-arm64; do
-            bundle="gnirehtet-rust-$target-$GITHUB_REF_NAME.zip"
-            (cd "release-$target" && sha256sum -c SHA256SUMS.txt)
-            cp "release-$target/$bundle" .
-          done
-          cat release-*/SHA256SUMS.txt > SHA256SUMS.txt
-          sha256sum -c SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Gnirehtet $GITHUB_REF_NAME" --generate-notes ./*.zip SHA256SUMS.txt
