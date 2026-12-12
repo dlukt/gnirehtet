@@ -1,45 +1,81 @@
-#!/bin/bash
-# Make a gnirehtet release.
-#
-# Put your keystore properties into ~/.gradle/gradle.properties
-# (check app/build.gradle)
+#!/usr/bin/env python3
+"""Build a relay and package it with the signed APK from the same checkout."""
 
-set -e # fail on error
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+from zipfile import ZipFile, ZipInfo
 
-GRADLE=${GRADLE:-./gradlew} # set value ./gradlew if not set
-DIST=dist
-TARGET_DIR_JAVA=gnirehtet-java
-TARGET_DIR_RUST_LINUX=gnirehtet-rust-linux64
-TARGET_DIR_RUST_WIN=gnirehtet-rust-win64
+TARGETS = {
+    "linux-amd64": "x86_64-unknown-linux-musl",
+    "linux-arm64": "aarch64-unknown-linux-musl",
+    "windows-amd64": "x86_64-pc-windows-gnu",
+    "macos-amd64": "x86_64-apple-darwin",
+    "macos-arm64": "aarch64-apple-darwin",
+}
+DIST = Path("dist")
+APK = Path("app/build/outputs/apk/release/app-release.apk")
 
-version=$(git describe --tags --always)
-TARGET_JAVA="$TARGET_DIR_JAVA-$version".zip
-TARGET_RUST_LINUX="$TARGET_DIR_RUST_LINUX-$version".zip
-TARGET_RUST_WIN="$TARGET_DIR_RUST_WIN-$version".zip
 
-"$GRADLE" checkAll releaseAll releaseRustWindows
+def build(platform):
+    if platform == "java":
+        scripts = Path("relay-java/scripts")
+        return [Path("relay-java/build/libs/gnirehtet.jar"),
+                scripts / "gnirehtet", scripts / "gnirehtet.cmd",
+                scripts / "gnirehtet-run.cmd"]
 
-rm -rf "$DIST"
+    target = TARGETS[platform]
+    subprocess.run(["rustup", "target", "add", target], check=True)
+    env = os.environ.copy()
+    env.setdefault("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER", "rust-lld")
+    if platform == "windows-amd64":
+        env["CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS"] = "-C link-arg=-Wl,--no-insert-timestamp"
+    subprocess.run(["cargo", "build", "--release", "--locked", "--target", target],
+                   cwd="relay-rust", env=env, check=True)
+    output = Path("relay-rust/target") / target / "release"
+    if platform == "windows-amd64":
+        return [output / "gnirehtet.exe", Path("relay-rust/scripts/gnirehtet-run.cmd")]
+    return [output / "gnirehtet"]
 
-for dir in "$TARGET_DIR_JAVA" "$TARGET_DIR_RUST_LINUX" "$TARGET_DIR_RUST_WIN"
-do
-    mkdir -p "$DIST/$dir"
-    cp app/build/outputs/apk/release/gnirehtet-release.apk "$DIST/$dir"/gnirehtet.apk
-done
 
-cp relay-java/build/libs/gnirehtet.jar \
-   relay-java/scripts/gnirehtet \
-   relay-java/scripts/gnirehtet.cmd \
-   relay-java/scripts/gnirehtet-run.cmd \
-   "$DIST/$TARGET_DIR_JAVA"/
-cp relay-rust/target/release/gnirehtet "$DIST/$TARGET_DIR_RUST_LINUX"/
-strip "$DIST/$TARGET_DIR_RUST_LINUX"/gnirehtet  # remove symbols for smaller binary
-cp relay-rust/target/x86_64-pc-windows-gnu/release/gnirehtet.exe \
-   relay-rust/scripts/gnirehtet-run.cmd \
-   "$DIST/$TARGET_DIR_RUST_WIN"/
+def package(platform, version, apk):
+    name = "gnirehtet-java" if platform == "java" else f"gnirehtet-rust-{platform}"
+    files = build(platform)
+    archive = DIST / f"{name}-{version}.zip"
+    # ZipInfo fixes timestamps to the ZIP epoch. Avoid host modes and zlib variation.
+    with ZipFile(archive, "w") as bundle:
+        for path in [apk, *files]:
+            filename = "gnirehtet.apk" if path == apk else path.name
+            entry = ZipInfo(f"{name}/{filename}")
+            entry.create_system = 3
+            entry.external_attr = (0o100755 if filename == "gnirehtet" else 0o100644) << 16
+            bundle.writestr(entry, path.read_bytes())
+    return f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n"
 
-cd "$DIST"
-zip -r "$TARGET_JAVA" "$TARGET_DIR_JAVA"
-zip -r "$TARGET_RUST_LINUX" "$TARGET_DIR_RUST_LINUX"
-zip -r "$TARGET_RUST_WIN" "$TARGET_DIR_RUST_WIN"
-sha256sum "$TARGET_JAVA" "$TARGET_RUST_LINUX" "$TARGET_RUST_WIN" > SHA256SUMS.txt
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--platform", choices=[*TARGETS, "java"])
+    parser.add_argument("--apk", type=Path, help="Reuse an already signed APK (CI)")
+    args = parser.parse_args()
+    platforms = [args.platform] if args.platform else ["java", "linux-amd64", "linux-arm64", "windows-amd64"]
+    tasks = []
+    if not args.apk:
+        tasks += ["checkJava", ":app:assembleRelease"]
+    if "java" in platforms:
+        tasks.append(":relay-java:assembleRelease")
+    if tasks:
+        subprocess.run([os.environ.get("GRADLE", "./gradlew"), *tasks], check=True)
+    apk = args.apk or APK
+    if not apk.is_file():
+        parser.error("Missing signed APK. Configure RELEASE_STORE_FILE and signing properties.")
+    version = subprocess.check_output(["git", "rev-parse", "--short=12", "HEAD"], text=True).strip()
+    DIST.mkdir(exist_ok=True)
+    checksums = [package(platform, version, apk) for platform in platforms]
+    (DIST / "SHA256SUMS.txt").write_text("".join(checksums), encoding="ascii")
+
+
+if __name__ == "__main__":
+    main()

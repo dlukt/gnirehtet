@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-use chrono::Local;
+use jiff::Timestamp;
 use log::*;
 use mio::Events;
 use std::cell::RefCell;
@@ -53,15 +53,15 @@ impl Relay {
     ) -> io::Result<()> {
         let mut events = Events::with_capacity(1024);
         // no connection may expire before the UDP idle timeout delay
-        let mut next_cleaning_deadline = Local::now().timestamp() + IDLE_TIMEOUT_SECONDS as i64;
+        let mut next_cleaning_deadline = Timestamp::now().as_second() + IDLE_TIMEOUT_SECONDS as i64;
         loop {
             retry_on_intr!({
-                let timeout_seconds = max(0, next_cleaning_deadline - Local::now().timestamp());
+                let timeout_seconds = max(0, next_cleaning_deadline - Timestamp::now().as_second());
                 let timeout = Some(Duration::new(timeout_seconds as u64, 0));
                 selector.poll(&mut events, timeout)
             })?;
 
-            let now = Local::now().timestamp();
+            let now = Timestamp::now().as_second();
             if now >= next_cleaning_deadline {
                 tunnel_server.borrow_mut().clean_up(selector);
                 next_cleaning_deadline = now + CLEANING_INTERVAL_SECONDS;

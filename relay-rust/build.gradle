@@ -1,17 +1,17 @@
 task debug(type: Exec) {
-    commandLine 'cargo', 'build'
+    commandLine 'cargo', 'build', '--locked'
 }
 
 task release(type: Exec) {
-    commandLine 'cargo', 'build', '--release'
+    commandLine 'cargo', 'build', '--locked', '--release'
 }
 
 task test(type: Exec) {
-    commandLine 'cargo', 'test'
+    commandLine 'cargo', 'test', '--locked'
 }
 
 task install(type: Exec) {
-    commandLine 'cargo', 'install'
+    commandLine 'cargo', 'install', '--locked', '--path', '.'
 }
 
 task clean(type: Exec) {
@@ -36,5 +36,5 @@ task build(dependsOn: ['check', 'debug', 'release'])
 //   linker = "x86_64-w64-mingw32-gcc"
 //   ar = "x86_64-w64-mingw32-gcc-ar"
 task releaseCrossToWindows(type: Exec) {
-    commandLine 'cargo', 'build', '--release', '--target=x86_64-pc-windows-gnu'
+    commandLine 'cargo', 'build', '--locked', '--release', '--target=x86_64-pc-windows-gnu'
 }

@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-use chrono::prelude::Local;
+use jiff::Zoned;
 use log::*;
 use std::io::{self, Write};
 
@@ -30,8 +30,8 @@ impl Log for SimpleLogger {
 
     fn log(&self, record: &Record) {
         if self.enabled(record.metadata()) {
-            let date = Local::now();
-            let formatted_date = date.format("%Y-%m-%d %H:%M:%S%.3f");
+            let date = Zoned::now();
+            let formatted_date = date.strftime("%Y-%m-%d %H:%M:%S%.3f");
             let msg = format!(
                 "{} {} {}: {}",
                 formatted_date,
