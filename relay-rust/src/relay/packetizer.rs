@@ -114,11 +114,7 @@ impl Packetizer {
         self.transport_header_mut()
             .set_payload_length(payload_length);
 
-        let mut ipv4_packet = Ipv4Packet::new(
-            &mut self.buffer[..total_length as usize],
-            self.ipv4_header_data.clone(),
-            self.transport_header_data.clone(),
-        );
+        let mut ipv4_packet = self.inflate(total_length);
         ipv4_packet.compute_checksums();
         ipv4_packet
     }

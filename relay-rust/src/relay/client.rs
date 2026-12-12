@@ -16,96 +16,83 @@
 
 use log::*;
 use mio::net::TcpStream;
-use mio::{Event, PollOpt, Ready, Token};
+use mio::{event::Event, Interest, Token};
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::io::{self, Write};
-use std::mem;
-use std::net::Shutdown;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use super::binary;
 use super::close_listener::CloseListener;
-use super::ipv4_packet::{Ipv4Packet, MAX_PACKET_LENGTH};
+use super::ipv4_packet::Ipv4Packet;
 use super::ipv4_packet_buffer::Ipv4PacketBuffer;
-use super::packet_source::PacketSource;
 use super::router::Router;
 use super::selector::Selector;
-use super::stream_buffer::StreamBuffer;
+use super::tcp_connection::TcpConnection;
 
 const TAG: &str = "Client";
+#[cfg(not(test))]
+const HIGH_WATER: usize = 16 * super::ipv4_packet::MAX_PACKET_LENGTH;
+// Exercise pause and resume within a single TCP window in loopback tests.
+#[cfg(test)]
+const HIGH_WATER: usize = 8192;
 
 pub struct Client {
     id: u32,
-    stream: TcpStream,
-    interests: Ready,
-    token: Token,
+    channel: ClientChannel,
     client_to_network: Ipv4PacketBuffer,
-    network_to_client: StreamBuffer,
     router: Router,
     close_listener: Box<dyn CloseListener<Client>>,
-    closed: bool,
-    pending_packet_sources: Vec<Rc<RefCell<dyn PacketSource>>>,
-    // number of remaining bytes of "id" to send to the client before relaying any data
-    pending_id_bytes: usize,
+    paused: Vec<Weak<RefCell<TcpConnection>>>,
 }
 
-/// Channel for connections to send back data immediately to the client
-pub struct ClientChannel<'a> {
-    network_to_client: &'a mut StreamBuffer,
-    stream: &'a TcpStream,
+/// Borrowed separately while the router dispatches packets.
+pub struct ClientChannel {
+    stream: TcpStream,
     token: Token,
-    interests: &'a mut Ready,
+    output: VecDeque<u8>,
 }
 
-impl<'a> ClientChannel<'a> {
-    fn new(
-        network_to_client: &'a mut StreamBuffer,
-        stream: &'a TcpStream,
-        token: Token,
-        interests: &'a mut Ready,
-    ) -> Self {
-        Self {
-            network_to_client,
-            stream,
-            token,
-            interests,
-        }
+impl ClientChannel {
+    // Stop taking new payloads at the high water mark. Allow control packets
+    // from in-flight operations to queue behind data, preserving wire order.
+    pub fn full(&self) -> bool {
+        self.output.len() >= HIGH_WATER
     }
 
-    // Functionally equivalent to Client::send_to_client(), except that it does not require to
-    // mutably borrow the whole client.
-    pub fn send_to_client(
-        &mut self,
-        selector: &mut Selector,
-        ipv4_packet: &Ipv4Packet,
-    ) -> io::Result<()> {
-        if ipv4_packet.length() as usize <= self.network_to_client.remaining() {
-            self.network_to_client.read_from(ipv4_packet.raw());
-            self.update_interests(selector);
-            Ok(())
-        } else {
-            warn!(target: TAG, "Client buffer full");
-            Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "Client buffer full",
-            ))
-        }
+    pub fn send_to_client(&mut self, selector: &mut Selector, packet: &Ipv4Packet) {
+        debug_assert_eq!(packet.raw().len(), usize::from(packet.length()));
+        self.output.extend(packet.raw());
+        self.update_interests(selector);
     }
 
     fn update_interests(&mut self, selector: &mut Selector) {
-        let ready = if self.network_to_client.is_empty() {
-            Ready::readable()
+        let interest = if self.output.is_empty() {
+            Interest::READABLE
+        } else if self.full() {
+            Interest::WRITABLE
         } else {
-            Ready::readable() | Ready::writable()
+            Interest::READABLE | Interest::WRITABLE
         };
-        if *self.interests != ready {
-            // interests must be changed
-            *self.interests = ready;
-            selector
-                .reregister(self.stream, self.token, ready, PollOpt::level())
-                .expect("Cannot register on poll");
+        selector
+            .set_interest(&mut self.stream, self.token, Some(interest))
+            .expect("Cannot update tunnel interests");
+    }
+}
+
+fn flush(stream: &mut impl Write, output: &mut VecDeque<u8>) -> io::Result<()> {
+    while !output.is_empty() {
+        let bytes = output.as_slices().0;
+        match retry_on_intr!(stream.write(bytes)) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                output.drain(..n);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) => return Err(e),
         }
     }
+    Ok(())
 }
 
 impl Client {
@@ -115,34 +102,28 @@ impl Client {
         stream: TcpStream,
         close_listener: Box<dyn CloseListener<Client>>,
     ) -> io::Result<Rc<RefCell<Self>>> {
-        // on start, we are interested only in writing (we must first send the client id)
-        let interests = Ready::writable();
         let rc = Rc::new(RefCell::new(Self {
             id,
-            stream,
-            interests,
-            token: Token(0), // default value, will be set afterwards
+            channel: ClientChannel {
+                stream,
+                token: Token(0),
+                // The id shares the normal partial-write path and always precedes packets.
+                output: VecDeque::from(binary::to_byte_array(id)),
+            },
             client_to_network: Ipv4PacketBuffer::new(),
-            network_to_client: StreamBuffer::new(16 * MAX_PACKET_LENGTH),
             router: Router::new(),
-            closed: false,
             close_listener,
-            pending_packet_sources: Vec::new(),
-            pending_id_bytes: 4,
+            paused: Vec::new(),
         }));
-
+        let handler = rc.clone();
         {
-            let mut self_ref = rc.borrow_mut();
-            // set client as router owner
-            self_ref.router.set_client(Rc::downgrade(&rc));
-
-            let rc2 = rc.clone();
-            // must anotate selector type: https://stackoverflow.com/a/44004103/1987178
-            let handler =
-                move |selector: &mut Selector, event| rc2.borrow_mut().on_ready(selector, event);
-            let token =
-                selector.register(&self_ref.stream, handler, interests, PollOpt::level())?;
-            self_ref.token = token;
+            let mut client = rc.borrow_mut();
+            client.router.set_client(Rc::downgrade(&rc));
+            client.channel.token = selector.register(
+                &mut client.channel.stream,
+                move |selector, event| handler.borrow_mut().on_ready(selector, event),
+                Interest::READABLE | Interest::WRITABLE,
+            )?;
         }
         Ok(rc)
     }
@@ -150,211 +131,88 @@ impl Client {
     pub fn id(&self) -> u32 {
         self.id
     }
-
     pub fn router(&mut self) -> &mut Router {
         &mut self.router
     }
-
-    pub fn channel(&mut self) -> ClientChannel<'_> {
-        ClientChannel::new(
-            &mut self.network_to_client,
-            &self.stream,
-            self.token,
-            &mut self.interests,
-        )
+    pub fn channel(&mut self) -> &mut ClientChannel {
+        &mut self.channel
     }
 
-    fn close(&mut self, selector: &mut Selector) {
-        self.closed = true;
-        selector.deregister(&self.stream, self.token).unwrap();
-        // shutdown only (there is no close), the socket will be closed on drop
-        if self.stream.shutdown(Shutdown::Both).is_err() {
-            warn!(target: TAG, "Cannot shutdown client socket");
-        }
-        self.router.clear(selector);
-        self.close_listener.on_closed(self);
+    pub fn pause_reader(&mut self, reader: Weak<RefCell<TcpConnection>>) {
+        self.paused.push(reader);
     }
 
-    fn on_ready(&mut self, selector: &mut Selector, event: Event) {
-        #[allow(clippy::match_wild_err_arm)]
-        match self.process(selector, event) {
-            Ok(_) => (),
-            Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => {
-                debug!(target: TAG, "Spurious event, ignoring")
+    fn on_ready(&mut self, selector: &mut Selector, event: &Event) {
+        if let Err(e) = self.process(selector, event) {
+            debug!(target: TAG, "Tunnel closed: {}", e);
+            if let Err(e) = selector.deregister(&mut self.channel.stream, self.channel.token) {
+                warn!(target: TAG, "Cannot deregister client: {}", e);
             }
-            Err(_) => panic!("Unexpected unhandled error"),
+            self.router.clear(selector);
+            self.close_listener.on_closed(self);
         }
     }
 
-    // return Err(err) with err.kind() == io::ErrorKind::WouldBlock on spurious event
-    fn process(&mut self, selector: &mut Selector, event: Event) -> io::Result<()> {
-        if !self.closed {
-            let ready = event.readiness();
-            if ready.is_writable() {
-                self.process_send(selector)?;
-            }
-            if !self.closed && ready.is_readable() {
-                self.process_receive(selector)?;
-            }
-            if !self.closed {
-                self.update_interests(selector);
+    fn process(&mut self, selector: &mut Selector, event: &Event) -> io::Result<()> {
+        if event.is_writable() || event.is_write_closed() || event.is_error() {
+            flush(&mut self.channel.stream, &mut self.channel.output)?;
+            if self.channel.output.len() <= HIGH_WATER / 2 {
+                for reader in self.paused.drain(..).filter_map(|weak| weak.upgrade()) {
+                    reader.borrow_mut().resume_read(selector);
+                }
             }
         }
-        Ok(())
-    }
-
-    // return Err(err) with err.kind() == io::ErrorKind::WouldBlock on spurious event
-    fn process_send(&mut self, selector: &mut Selector) -> io::Result<()> {
-        if self.must_send_id() {
-            match self.send_id() {
-                Ok(_) => {
-                    if self.pending_id_bytes == 0 {
-                        debug!(target: TAG, "Client id #{} sent to client", self.id);
+        if event.is_readable() || event.is_read_closed() || event.is_error() {
+            while !self.channel.full() {
+                match retry_on_intr!(self.client_to_network.read_from(&mut self.channel.stream)) {
+                    Ok(true) => {
+                        while let Some(packet) = self.client_to_network.as_ipv4_packet() {
+                            self.router
+                                .send_to_network(selector, &mut self.channel, &packet);
+                            self.client_to_network.next();
+                        }
                     }
-                }
-                Err(err) => {
-                    if err.kind() == io::ErrorKind::WouldBlock {
-                        // rethrow
-                        return Err(err);
-                    }
-                    error!(target: TAG, "Cannot write client id #{}", self.id);
-                    self.close(selector);
-                }
-            }
-        } else {
-            match self.write() {
-                Ok(_) => self.process_pending(selector),
-                Err(err) => {
-                    error!(target: TAG, "Cannot write: [{:?}] {}", err.kind(), err);
-                    self.close(selector);
+                    Ok(false) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => return Err(e),
                 }
             }
         }
+        self.channel.update_interests(selector);
         Ok(())
-    }
-
-    // return Err(err) with err.kind() == io::ErrorKind::WouldBlock on spurious event
-    fn process_receive(&mut self, selector: &mut Selector) -> io::Result<()> {
-        match self.read() {
-            Ok(true) => self.push_to_network(selector),
-            Ok(false) => {
-                debug!(target: TAG, "EOF reached");
-                self.close(selector);
-            }
-            Err(err) => {
-                if err.kind() == io::ErrorKind::WouldBlock {
-                    // rethrow
-                    return Err(err);
-                }
-                error!(target: TAG, "Cannot read: [{:?}] {}", err.kind(), err);
-                self.close(selector);
-            }
-        }
-        Ok(())
-    }
-
-    pub fn send_to_client(
-        &mut self,
-        selector: &mut Selector,
-        ipv4_packet: &Ipv4Packet,
-    ) -> io::Result<()> {
-        if ipv4_packet.length() as usize <= self.network_to_client.remaining() {
-            self.network_to_client.read_from(ipv4_packet.raw());
-            self.update_interests(selector);
-            Ok(())
-        } else {
-            warn!(target: TAG, "Client buffer full");
-            Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "Client buffer full",
-            ))
-        }
-    }
-
-    pub fn register_pending_packet_source(&mut self, source: Rc<RefCell<dyn PacketSource>>) {
-        self.pending_packet_sources.push(source);
-    }
-
-    fn send_id(&mut self) -> io::Result<()> {
-        assert!(self.must_send_id());
-        let raw_id = binary::to_byte_array(self.id);
-        let w = self.stream.write(&raw_id[4 - self.pending_id_bytes..])?;
-        self.pending_id_bytes -= w;
-        Ok(())
-    }
-
-    fn update_interests(&mut self, selector: &mut Selector) {
-        self.channel().update_interests(selector);
-    }
-
-    fn read(&mut self) -> io::Result<bool> {
-        self.client_to_network.read_from(&mut self.stream)
-    }
-
-    fn write(&mut self) -> io::Result<()> {
-        self.network_to_client.write_to(&mut self.stream)?;
-        Ok(())
-    }
-
-    fn push_to_network(&mut self, selector: &mut Selector) {
-        while self.push_one_packet_to_network(selector) {
-            self.client_to_network.next();
-        }
-    }
-
-    fn push_one_packet_to_network(&mut self, selector: &mut Selector) -> bool {
-        match self.client_to_network.as_ipv4_packet() {
-            Some(ref packet) => {
-                let mut client_channel = ClientChannel::new(
-                    &mut self.network_to_client,
-                    &self.stream,
-                    self.token,
-                    &mut self.interests,
-                );
-                self.router
-                    .send_to_network(selector, &mut client_channel, packet);
-                true
-            }
-            None => false,
-        }
-    }
-
-    fn process_pending(&mut self, selector: &mut Selector) {
-        let mut vec = Vec::new();
-        mem::swap(&mut self.pending_packet_sources, &mut vec);
-        for pending in vec.into_iter() {
-            let consumed = {
-                let mut source = pending.borrow_mut();
-                let result = {
-                    let ipv4_packet = source
-                        .get()
-                        .expect("Unexpected pending source with no packet");
-                    self.send_to_client(selector, &ipv4_packet)
-                };
-                #[allow(clippy::match_wild_err_arm)]
-                match result {
-                    Ok(_) => {
-                        source.next(selector);
-                        true
-                    }
-                    Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => false,
-                    Err(_) => {
-                        panic!("Cannot send packet to client for unknown reason");
-                    }
-                }
-            };
-            if !consumed {
-                // keep it pending
-                self.pending_packet_sources.push(pending);
-            }
-        }
     }
 
     pub fn clean_expired_connections(&mut self, selector: &mut Selector) {
         self.router.clean_expired_connections(selector);
     }
+}
 
-    fn must_send_id(&self) -> bool {
-        self.pending_id_bytes > 0
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_write_then_would_block_preserves_id_and_packet_order() {
+        struct ShortWriter(Vec<u8>);
+        impl Write for ShortWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                if !self.0.is_empty() {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                self.0.extend_from_slice(&data[..2]);
+                Ok(2)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut output = VecDeque::from(binary::to_byte_array(0x01020304));
+        output.extend(b"packet");
+        let mut writer = ShortWriter(Vec::new());
+        flush(&mut writer, &mut output).unwrap();
+        assert_eq!(writer.0, [1, 2]);
+        flush(&mut writer.0, &mut output).unwrap();
+        assert_eq!(writer.0, b"\x01\x02\x03\x04packet");
+        assert!(output.is_empty());
     }
 }

@@ -46,11 +46,9 @@ reconnection. This check parses Android 12 dumpsys output and verifies the VPN
 is registered as its own underlying network. Test actual DNS, HTTP, HTTPS and
 a Play download separately.
 
-Mio stays on 0.6.23 because the selector uses level-triggered events and can
-pause a socket with an empty interest set. Newer Mio requires changes to
-event processing and backpressure. RustSec flags its transitive net2 as
-unmaintained (RUSTSEC-2020-0016). The Windows compiler also warns about
-future incompatibility in net2.
+The Rust loopback tests run with `cargo test --locked`. They bind ephemeral
+IPv4 ports and use a local DNS responder. The test build lowers the tunnel
+high water mark to exercise backpressure within a single TCP window.
 
 ### Release packages
 
@@ -182,7 +180,7 @@ synchronization to handle packets.
 
 [asynchronous I/O]: https://en.wikipedia.org/wiki/Asynchronous_I/O
 [Java NIO]: https://en.wikipedia.org/wiki/New_I/O_%28Java%29
-[Rust mio]: https://docs.rs/mio/0.6.10/mio/
+[Rust mio]: https://docs.rs/mio/1/mio/
 
 
 ### Selector
@@ -216,11 +214,17 @@ simply the socket instances themselves ([`TcpListener`][mio/TcpListener],
 [`TcpStream`][mio/TcpStream] and [`UdpSocket`][mio/UdpSocket]). A
 [`Client`][rust/client] is created for every accepted _client_.
 
-[mio/Poll]: https://docs.rs/mio/0.6.10/mio/struct.Poll.html
-[mio/Token]: https://docs.rs/mio/0.6.10/mio/struct.Token.html
-[mio/TcpListener]: https://docs.rs/mio/0.6.10/mio/net/struct.TcpListener.html
-[mio/TcpStream]: https://docs.rs/mio/0.6.10/mio/net/struct.TcpStream.html
-[mio/UdpSocket]: https://docs.rs/mio/0.6.10/mio/net/struct.UdpSocket.html
+Mio readiness is a hint. Drain accepts, reads and writes independently until
+`WouldBlock`, EOF, a fatal error or a flow-control limit. The selector keeps a
+paused socket's handler and token while removing its OS registration. Resuming
+registers it again with the same token. Closing disables the handler immediately
+and delays token reuse until dispatch of the current event batch finishes.
+
+[mio/Poll]: https://docs.rs/mio/1/mio/struct.Poll.html
+[mio/Token]: https://docs.rs/mio/1/mio/struct.Token.html
+[mio/TcpListener]: https://docs.rs/mio/1/mio/net/struct.TcpListener.html
+[mio/TcpStream]: https://docs.rs/mio/1/mio/net/struct.TcpStream.html
+[mio/UdpSocket]: https://docs.rs/mio/1/mio/net/struct.UdpSocket.html
 [rust/selector]: relay-rust/src/relay/selector.rs
 [rust/relay]: relay-rust/src/relay/relay.rs
 [rust/client]: relay-rust/src/relay/client.rs
@@ -411,18 +415,23 @@ retransmission mechanism**.
 
 [contraposition]: https://en.wikipedia.org/wiki/Contraposition
 
-To prevent retrieving a packet while our buffers are full, we indicate that we
-are not interested in reading ([`interestOps`][nio/interestOps] |
-[`interest`][mio/reregister]) the TCP channel when some pending data remain to
-be written to the client buffer. Once some space becomes available, the client
-then _pulls_ the available packets from the `TcpConnection`s, which are _packet
-sources_ ([`PacketSource`][java/PacketSource] |
-[`PacketSource`][rust/packet-source]).
+The Java relay uses [interestOps][nio/interestOps] and pulls pending packets
+from [PacketSource][java/PacketSource] when the client buffer drains.
+
+The Rust relay defers TCP reads at the socket. When the tunnel output queue
+reaches 16 maximum IPv4 packets, the relay pauses TCP readers and stops
+accepting more input from the tunnel. Control packets from operations already
+in progress can still queue in order. Once the queue drains to half that size,
+the relay rechecks paused readers against the current TCP window. A weak
+reference lets a closed connection disappear while paused.
+
+Only payload bytes queued for the device advance the outgoing TCP data
+sequence. In the other direction, the relay acknowledges bytes as the network
+socket accepts them. SYN and FIN each consume one sequence number. UDP retains
+datagram boundaries across blocked writes and remains best effort under load.
 
 [nio/interestOps]: https://developer.android.com/reference/java/nio/channels/SelectionKey.html#interestOps%28int%29
-[mio/reregister]: https://docs.rs/mio/0.6.10/mio/struct.Poll.html#method.reregister
 [java/PacketSource]: relay-java/src/main/java/com/genymobile/gnirehtet/relay/PacketSource.java
-[rust/packet-source]: relay-rust/src/relay/packet\_source.rs
 
 
 ## Hack

@@ -14,33 +14,24 @@
  * limitations under the License.
  */
 
-use log::*;
-use mio::{Event, Evented, Events, Poll, PollOpt, Ready, Token};
+use mio::event::{Event, Source};
+use mio::{Events, Interest, Poll, Token};
 use slab::Slab;
 use std::io;
 use std::rc::Rc;
 use std::time::Duration;
 
-const TAG: &str = "Selector";
+type Handler = Rc<dyn Fn(&mut Selector, &Event)>;
 
-pub trait EventHandler {
-    fn on_ready(&self, selector: &mut Selector, event: Event);
-}
-
-impl<F> EventHandler for F
-where
-    F: Fn(&mut Selector, Event),
-{
-    fn on_ready(&self, selector: &mut Selector, event: Event) {
-        self(selector, event);
-    }
+struct Entry {
+    handler: Option<Handler>,
+    interest: Option<Interest>,
 }
 
 pub struct Selector {
     poll: Poll,
-    handlers: Slab<Rc<dyn EventHandler>>,
-    // tokens to be removed after all the current poll events are executed
-    tokens_to_remove: Vec<Token>,
+    handlers: Slab<Entry>,
+    retired: Vec<Token>,
 }
 
 impl Selector {
@@ -48,77 +39,127 @@ impl Selector {
         Ok(Self {
             poll: Poll::new()?,
             handlers: Slab::with_capacity(1024),
-            tokens_to_remove: Vec::new(),
+            retired: Vec::new(),
         })
     }
 
-    pub fn register<E, H>(
+    pub fn register(
         &mut self,
-        handle: &E,
-        handler: H,
-        interest: Ready,
-        opts: PollOpt,
-    ) -> io::Result<Token>
-    where
-        E: Evented + ?Sized,
-        H: EventHandler + 'static,
-    {
-        let token = Token(self.handlers.insert(Rc::new(handler)));
-        if let Err(err) = self.poll.register(handle, token, interest, opts) {
-            // remove the token we just added
-            self.handlers.remove(token.0);
-            Err(err)
-        } else {
-            Ok(token)
-        }
+        source: &mut impl Source,
+        handler: impl Fn(&mut Selector, &Event) + 'static,
+        interest: Interest,
+    ) -> io::Result<Token> {
+        let slot = self.handlers.vacant_entry();
+        let token = Token(slot.key());
+        self.poll.registry().register(source, token, interest)?;
+        slot.insert(Entry {
+            handler: Some(Rc::new(handler)),
+            interest: Some(interest),
+        });
+        Ok(token)
     }
 
-    pub fn reregister<E>(
+    // A paused socket keeps its handler and token, but has no OS registration.
+    pub fn set_interest(
         &mut self,
-        handle: &E,
+        source: &mut impl Source,
         token: Token,
-        interest: Ready,
-        opts: PollOpt,
-    ) -> io::Result<()>
-    where
-        E: Evented + ?Sized,
-    {
-        self.poll.reregister(handle, token, interest, opts)
-    }
-
-    pub fn deregister<E>(&mut self, handle: &E, token: Token) -> io::Result<()>
-    where
-        E: Evented + ?Sized,
-    {
-        self.poll.deregister(handle)?;
-        // remove them before next poll()
-        self.tokens_to_remove.push(token);
+        next: Option<Interest>,
+    ) -> io::Result<()> {
+        let entry = &mut self.handlers[token.0];
+        let registry = self.poll.registry();
+        match (entry.interest, next) {
+            (old, new) if old == new => return Ok(()),
+            (None, Some(i)) => registry.register(source, token, i)?,
+            (Some(_), Some(i)) => registry.reregister(source, token, i)?,
+            (Some(_), None) => registry.deregister(source)?,
+            (None, None) => return Ok(()),
+        }
+        entry.interest = next;
         Ok(())
     }
 
-    fn clean_removed_tokens(&mut self) {
-        for &token in &self.tokens_to_remove {
-            self.handlers.remove(token.0);
+    pub fn deregister(&mut self, source: &mut impl Source, token: Token) -> io::Result<()> {
+        let entry = &mut self.handlers[token.0];
+        // Ignore remaining events immediately, but don't recycle this token within the batch.
+        if entry.handler.take().is_some() {
+            self.retired.push(token);
+            if entry.interest.take().is_some() {
+                self.poll.registry().deregister(source)?;
+            }
         }
-        self.tokens_to_remove.clear();
+        Ok(())
     }
 
-    pub fn poll(&mut self, events: &mut Events, timeout: Option<Duration>) -> io::Result<usize> {
+    pub fn poll(&mut self, events: &mut Events, timeout: Option<Duration>) -> io::Result<()> {
         self.poll.poll(events, timeout)
     }
 
     pub fn run_handlers(&mut self, events: &Events) {
         for event in events {
-            debug!(target: TAG, "event={:?}", event);
-            let handler = self
+            if let Some(handler) = self
                 .handlers
-                .get_mut(event.token().0)
-                .expect("Token not found")
-                .clone();
-            handler.on_ready(self, event);
+                .get(event.token().0)
+                .filter(|entry| entry.interest.is_some())
+                .and_then(|entry| entry.handler.clone())
+            {
+                handler(self, event);
+            }
         }
+        for token in self.retired.drain(..) {
+            self.handlers.remove(token.0);
+        }
+    }
+}
 
-        // remove the tokens marked as removed
-        self.clean_removed_tokens();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mio::net::UdpSocket;
+    use std::cell::Cell;
+
+    #[test]
+    fn pause_resume_and_retire_with_events_in_flight() {
+        let mut selector = Selector::create().unwrap();
+        let mut socket = UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let calls = Rc::new(Cell::new(0));
+        let seen = calls.clone();
+        let token = selector
+            .register(
+                &mut socket,
+                move |_, _| seen.set(seen.get() + 1),
+                Interest::READABLE,
+            )
+            .unwrap();
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender
+            .send_to(b"pending", socket.local_addr().unwrap())
+            .unwrap();
+        let mut events = Events::with_capacity(8);
+        let timeout = Some(Duration::from_secs(2));
+        selector.poll(&mut events, timeout).unwrap();
+        assert!(!events.is_empty());
+        selector.set_interest(&mut socket, token, None).unwrap();
+        selector.run_handlers(&events);
+        assert_eq!(calls.get(), 0);
+        selector
+            .set_interest(&mut socket, token, Some(Interest::READABLE))
+            .unwrap();
+        selector.poll(&mut events, timeout).unwrap();
+        selector.run_handlers(&events);
+        assert_eq!(calls.get(), 1);
+        selector.set_interest(&mut socket, token, None).unwrap();
+        selector.deregister(&mut socket, token).unwrap();
+        let next = selector
+            .register(
+                &mut socket,
+                |_, _| panic!("stale event"),
+                Interest::READABLE,
+            )
+            .unwrap();
+        assert_ne!(token, next);
+        selector.run_handlers(&events);
+        assert_eq!(calls.get(), 1);
+        assert!(!selector.handlers.contains(token.0));
     }
 }
