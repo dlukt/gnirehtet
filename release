@@ -20,12 +20,6 @@ APK = Path("app/build/outputs/apk/release/app-release.apk")
 
 
 def build(platform):
-    if platform == "java":
-        scripts = Path("relay-java/scripts")
-        return [Path("relay-java/build/libs/gnirehtet.jar"),
-                scripts / "gnirehtet", scripts / "gnirehtet.cmd",
-                scripts / "gnirehtet-run.cmd"]
-
     target = TARGETS[platform]
     subprocess.run(["rustup", "target", "add", target], check=True)
     env = os.environ.copy()
@@ -41,7 +35,7 @@ def build(platform):
 
 
 def package(platform, version, apk):
-    name = "gnirehtet-java" if platform == "java" else f"gnirehtet-rust-{platform}"
+    name = f"gnirehtet-rust-{platform}"
     files = build(platform)
     archive = DIST / f"{name}-{version}.zip"
     # ZipInfo fixes timestamps to the ZIP epoch. Avoid host modes and zlib variation.
@@ -57,17 +51,13 @@ def package(platform, version, apk):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--platform", choices=[*TARGETS, "java"])
+    parser.add_argument("--platform", choices=list(TARGETS))
     parser.add_argument("--apk", type=Path, help="Reuse an already signed APK (CI)")
     args = parser.parse_args()
-    platforms = [args.platform] if args.platform else ["java", "linux-amd64", "linux-arm64", "windows-amd64"]
-    tasks = []
+    platforms = [args.platform] if args.platform else ["linux-amd64", "linux-arm64", "windows-amd64"]
     if not args.apk:
-        tasks += ["checkJava", ":app:assembleRelease"]
-    if "java" in platforms:
-        tasks.append(":relay-java:assembleRelease")
-    if tasks:
-        subprocess.run([os.environ.get("GRADLE", "./gradlew"), *tasks], check=True)
+        subprocess.run([os.environ.get("GRADLE", "./gradlew"), ":app:check",
+                        ":app:assembleRelease"], check=True)
     apk = args.apk or APK
     if not apk.is_file():
         parser.error("Missing signed APK. Configure RELEASE_STORE_FILE and signing properties.")

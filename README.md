@@ -17,30 +17,10 @@ _**This project is not actively maintained anymore, only major blockers (like
 build issues) are fixed. It should still work, though.**_
 
 
-## Flavors
-
-Two implementations of _Gnirehtet_ are available:
- - one in **Java**;
- - one in **Rust**.
-
-
-### Which one to choose?
-
-Use the **Rust** implementation. The native binary consumes less CPU and memory,
-and does not require a _Java_ runtime environment.
-
-The relay server of _Gnirehtet_ was initially only implemented in Java. As a
-benefit, the same "binary" runs on every platform having _Java 8_ runtime
-installed. It is still maintained to provide a working alternative in case of
-problems with the Rust version.
-
-
 ## Requirements
 
-The Android application requires at least API 21 (Android 5.0).
-
-For the _Java_ version only, _Java 8_ (JRE) is required on your computer. On
-Debian-based distros, install the package `openjdk-8-jre`.
+The native Rust relay runs without a Java runtime. The Android client is
+written in Java and requires at least API 21 (Android 5.0).
 
 ### adb
 
@@ -80,12 +60,12 @@ brew install gnirehtet
 
 ### Download
 
-Download the [latest release][latest] in the flavor you want.
+This fork builds native packages for Linux (AMD64 and ARM64), Windows
+(AMD64) and macOS (AMD64 and ARM64). See the [build and packaging
+instructions](DEVELOP.md#release-packages) for this revision.
 
-[latest]: https://github.com/Genymobile/gnirehtet/releases/latest
-
-
-#### Rust
+The following downloads are older upstream builds. Extract the archive
+for your platform before running Gnirehtet.
 
  - **Linux:** [`gnirehtet-rust-linux64-v2.5.1.zip`][direct-rust-linux64]  
    (SHA-256: _dee55499ca4fef00ce2559c767d2d8130163736d43fdbce753e923e75309c275_)
@@ -99,30 +79,13 @@ Download the [latest release][latest] in the flavor you want.
 [direct-rust-win64]: https://github.com/Genymobile/gnirehtet/releases/download/v2.5.1/gnirehtet-rust-win64-v2.5.1.zip
 [direct-rust-macos64]: https://github.com/Genymobile/gnirehtet/releases/download/v2.2.1/gnirehtet-rust-macos64-v2.2.1.zip
 
-Then extract it.
-
-The Linux and MacOS archives contain:
+The Linux and macOS archives contain:
  - `gnirehtet.apk`
  - `gnirehtet`
 
 The Windows archive contains:
  - `gnirehtet.apk`
  - `gnirehtet.exe`
- - `gnirehtet-run.cmd`
-
-
-#### Java
-
- - **All platforms:** [`gnirehtet-java-v2.5.1.zip`][direct-java]  
-   (SHA-256: _816748078fa6a304600a294a13338a06ac778bcc0e57b62d88328c7968ad2d3a_)
-
-[direct-java]: https://github.com/Genymobile/gnirehtet/releases/download/v2.5.1/gnirehtet-java-v2.5.1.zip
-
-Then extract it. The archive contains:
- - `gnirehtet.apk`
- - `gnirehtet.jar`
- - `gnirehtet`
- - `gnirehtet.cmd`
  - `gnirehtet-run.cmd`
 
 
