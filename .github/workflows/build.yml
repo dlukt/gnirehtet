@@ -48,7 +48,8 @@ jobs:
         with:
           distribution: temurin
           java-version: '27'
-      - run: sdkmanager 'platforms;android-37.2' 'build-tools;37.0.0'
+      - run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-37.2' 'build-tools;37.0.0'
       - run: ./gradlew checkJava debugJava releaseJava
       - if: ${{ !inputs.release }}
         run: cp app/build/outputs/apk/debug/app-debug.apk gnirehtet.apk

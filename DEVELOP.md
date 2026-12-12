@@ -9,7 +9,7 @@ Use JDK 27, the checked-in Gradle 9.9.4 wrapper and Android Gradle Plugin
 9.5.3. Set `JAVA_HOME` and `ANDROID_HOME`, then install the SDK components
 with Android command-line tools:
 
-    sdkmanager 'platforms;android-37.2' 'build-tools;37.0.0' platform-tools
+    "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-37.2' 'build-tools;37.0.0' platform-tools
 
 Install [rustup](https://rustup.rs/). The repository pins Rust 1.100.1.
 Use the committed lockfile when building.
