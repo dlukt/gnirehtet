@@ -86,8 +86,15 @@ or notarization.
    on hardware and record the results on the PR.
 4. Only after merge, push the matching stable version tag (for example
    `v3.0.0`) on the reviewed master commit. The workflow checks ancestry and
-   version, runs the signed builds and publishes the five ZIPs and combined
-   `SHA256SUMS.txt` on GitHub. Only the tag publication job can write releases.
+   version and runs the signed builds. Both Linux ZIPs and Windows must pass
+   before publication with `SHA256SUMS.txt`. Each macOS architecture has its
+   own build and publication job. After its checks pass and the release exists,
+   it adds its ZIP and a matching `.zip.sha256` file. Check with
+   `shasum -a 256 -c <archive>.sha256` from the download directory.
+5. Check the workflow linked in the release notes for queued, failed or
+   cancelled jobs. A missing macOS archive is outstanding. Rerun its failed
+   job on the original tag, keeping all verification steps. Only publication
+   jobs have release write access.
 
 ### Android Studio
 
